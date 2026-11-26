@@ -825,9 +825,12 @@ function RecordsModule({ user, type, title }: { user: User; type: ModuleRecord['
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [readingImage, setReadingImage] = useState(false)
+  const [imageCompressionProgress, setImageCompressionProgress] = useState(0)
   const [imageData, setImageData] = useState<string | null>(null)
   const [imageName, setImageName] = useState('')
   const [imageError, setImageError] = useState('')
+  const [viewingPhoto, setViewingPhoto] = useState<{ data: string; fileName: string; alt: string } | null>(null)
+  const closePhotoButtonRef = useRef<HTMLButtonElement>(null)
 
   const loadRecords = useCallback(async () => {
     setLoading(true)
@@ -844,6 +847,15 @@ function RecordsModule({ user, type, title }: { user: User; type: ModuleRecord['
   }, [type, user])
 
   useEffect(() => { void loadRecords() }, [loadRecords])
+  useEffect(() => {
+    if (!viewingPhoto) return
+    closePhotoButtonRef.current?.focus()
+    function closeOnEscape(event: KeyboardEvent) {
+      if (event.key === 'Escape') setViewingPhoto(null)
+    }
+    window.addEventListener('keydown', closeOnEscape)
+    return () => window.removeEventListener('keydown', closeOnEscape)
+  }, [viewingPhoto])
 
   function openRecordDialog(record: ModuleRecord | null) {
     setEditing(record)
@@ -851,37 +863,54 @@ function RecordsModule({ user, type, title }: { user: User; type: ModuleRecord['
     setImageData(record?.imageData || null)
     setImageName(record?.imageData ? 'Fotografie deja atașată' : '')
     setImageError('')
+    setImageCompressionProgress(0)
     setError('')
     setSuccess('')
     setDialogOpen(true)
   }
 
-  function uploadRecordImage(event: React.ChangeEvent<HTMLInputElement>) {
+  function openPhoto(record: ModuleRecord) {
+    if (!record.imageData) return
+    const mimeType = record.imageData.slice(5, record.imageData.indexOf(';'))
+    const rawExtension = mimeType.split('/')[1] || 'jpg'
+    const extension = rawExtension === 'jpeg' ? 'jpg' : rawExtension.replace(/[^a-z0-9]/gi, '') || 'jpg'
+    const safeId = (record.number || record.id).replace(/[^a-z0-9_-]/gi, '-')
+    setViewingPhoto({
+      data: record.imageData,
+      fileName: `${type}-${safeId}.${extension}`,
+      alt: `Fotografie pentru ${record.number || record.id}`,
+    })
+  }
+
+  async function uploadRecordImage(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.currentTarget.files?.[0]
     if (!file) return
     setImageError('')
-    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || file.size > 5 * 1024 * 1024) {
-      setImageError('Fotografia trebuie să fie PNG, JPG sau WebP și să nu depășească 5 MB.')
+    if (!file.type.startsWith('image/') && !/\.(heic|heif)$/i.test(file.name)) {
+      setImageError('Selectați un fișier imagine, inclusiv o fotografie HEIC de pe iPhone.')
       event.currentTarget.value = ''
       return
     }
     setReadingImage(true)
-    const reader = new FileReader()
-    reader.onerror = () => {
-      setReadingImage(false)
-      setImageError('Fotografia nu a putut fi citită.')
-    }
-    reader.onload = () => {
-      setReadingImage(false)
-      if (typeof reader.result !== 'string') {
-        setImageError('Fotografia nu a putut fi citită.')
-        return
-      }
-      setImageData(reader.result)
-      setImageName(file.name)
-    }
-    reader.readAsDataURL(file)
+    setImageCompressionProgress(0)
     event.currentTarget.value = ''
+    try {
+      const optimizedFile = await compressImageFile(file, {
+        maxSizeMB: 4.5,
+        maxWidthOrHeight: 2560,
+        initialQuality: 0.92,
+        outputType: 'image/jpeg',
+        preserveExif: true,
+        onProgress: setImageCompressionProgress,
+      })
+      setImageData(await readFileAsDataUrl(optimizedFile))
+      setImageName(`${file.name} · ${Math.max(1, Math.round(optimizedFile.size / 1024))} KB`)
+    } catch (compressionError) {
+      setReadingImage(false)
+      setImageError(compressionError instanceof Error ? compressionError.message : 'Fotografia nu a putut fi optimizată.')
+    } finally {
+      setReadingImage(false)
+    }
   }
 
   async function submitRecord(event: React.FormEvent<HTMLFormElement>) {
@@ -896,8 +925,8 @@ function RecordsModule({ user, type, title }: { user: User; type: ModuleRecord['
       title: type === 'procese' ? 'Proces verbal' : type === 'rap' ? 'Raport operativ' : String(form.get('title') || '').trim(),
       number: String(form.get('number') || '').trim(),
       materialNumber: type === 'rap' ? String(form.get('materialNumber') || '').trim() : undefined,
-      category: String(form.get('category') || '') as ModuleRecord['category'],
-      documentType: String(form.get('documentType') || '') as ModuleRecord['documentType'],
+      category: type === 'procese' ? String(form.get('category') || '') as ModuleRecord['category'] : undefined,
+      documentType: type === 'procese' ? String(form.get('documentType') || '') as ModuleRecord['documentType'] : undefined,
       date: String(form.get('date') || ''),
       registrationDate: type === 'aduceri' ? String(form.get('registrationDate') || '') : undefined,
       location: String(form.get('location') || '').trim(),
@@ -981,13 +1010,13 @@ function RecordsModule({ user, type, title }: { user: User; type: ModuleRecord['
                       {type === 'procese' ? (
                         <>
                           <td>{record.category || '—'}</td><td>{record.documentType || '—'}</td>
-                          <td>{record.imageData ? <img className="record-photo-thumb" src={record.imageData} alt={`Fotografie pentru ${record.number || record.id}`}/> : '—'}</td>
+                          <td>{record.imageData ? <button className="record-photo-button" aria-label={`Vizualizează fotografia pentru ${record.number || record.id}`} onClick={() => openPhoto(record)}><img className="record-photo-thumb" src={record.imageData} alt=""/></button> : '—'}</td>
                           <td>{record.sector}</td><td>{record.date.split('-').reverse().join('.')}</td><td>{record.owner}</td>
                         </>
                       ) : (
                         <>
                           <td>{record.materialNumber || '—'}</td>
-                          <td>{record.imageData ? <img className="record-photo-thumb" src={record.imageData} alt={`Fotografie pentru ${record.number || record.id}`}/> : '—'}</td>
+                          <td>{record.imageData ? <button className="record-photo-button" aria-label={`Vizualizează fotografia pentru ${record.number || record.id}`} onClick={() => openPhoto(record)}><img className="record-photo-thumb" src={record.imageData} alt=""/></button> : '—'}</td>
                           <td>{record.sector}</td><td>{record.date.split('-').reverse().join('.')}</td><td>{record.owner}</td>
                         </>
                       )}
@@ -1026,8 +1055,8 @@ function RecordsModule({ user, type, title }: { user: User; type: ModuleRecord['
               </>}
               {type !== 'aduceri' && <div className="record-photo-field">
                 <span>Fotografie obligatorie</span>
-                <FilePicker id={`record-photo-${type}`} accept="image/png,image/jpeg,image/webp" fileName={imageName} hint="PNG, JPG sau WebP · maximum 5 MB" buttonText="Alege fotografia" disabled={saving || readingImage} onChange={uploadRecordImage}/>
-                {readingImage && <span className="upload-feedback" role="status"><LoadingSpinner/>Se citește fotografia…</span>}
+                <FilePicker id={`record-photo-${type}`} accept="image/*,.heic,.heif" fileName={imageName} hint="Imagini uzuale, inclusiv HEIC · HEIC se convertește la JPG fără metadatele foto" buttonText="Alege fotografia" disabled={saving || readingImage} onChange={uploadRecordImage}/>
+                {readingImage && <span className="upload-feedback" role="status"><LoadingSpinner/>Se optimizează fotografia… {Math.round(imageCompressionProgress)}%</span>}
                 {imageData && <img className="record-photo-preview" src={imageData} alt="Previzualizarea fotografiei atașate"/>}
                 {imageError && <span className="profile-avatar-error" role="alert">{imageError}</span>}
               </div>}
@@ -1046,6 +1075,17 @@ function RecordsModule({ user, type, title }: { user: User; type: ModuleRecord['
           </section>
         </div>
       )}
+      {viewingPhoto && (
+        <div className="photo-viewer-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setViewingPhoto(null) }}>
+          <section className="photo-viewer" role="dialog" aria-modal="true" aria-label="Vizualizare fotografie">
+            <div className="photo-viewer-actions">
+              <a className="secondary-button" href={viewingPhoto.data} download={viewingPhoto.fileName}><Download size={16}/> Descarcă fotografia</a>
+              <button ref={closePhotoButtonRef} className="icon-button" aria-label="Închide fotografia" onClick={() => setViewingPhoto(null)}><X size={19}/></button>
+            </div>
+            <img src={viewingPhoto.data} alt={viewingPhoto.alt}/>
+          </section>
+        </div>
+      )}
     </>
   )
 }
@@ -1060,7 +1100,7 @@ type StatisticsData = {
 function TrashBin({ user }: { user: User }) {
   type TrashItem = {
     id: string
-    itemType: 'record' | 'file'
+    itemType: 'record' | 'file' | 'folder'
     module: string
     label: string
     owner: string
@@ -1086,9 +1126,11 @@ function TrashBin({ user }: { user: User }) {
   useEffect(() => { void loadTrash() }, [loadTrash])
 
   async function restoreItem(item: TrashItem) {
-    const url = item.itemType === 'file'
-      ? apiUrl(`/api/trash/files/${item.id}/restore`)
-      : apiUrl(`/api/trash/records/${item.recordType}/${item.id}/restore`)
+    const url = item.itemType === 'folder'
+      ? apiUrl(`/api/trash/folders/${item.id}/restore`)
+      : item.itemType === 'file'
+        ? apiUrl(`/api/trash/files/${item.id}/restore`)
+        : apiUrl(`/api/trash/records/${item.recordType}/${item.id}/restore`)
     const response = await apiFetch(url, { method: 'PUT', headers: sessionHeaders(user) })
     if (!response.ok) {
       setError((await response.json()).error || 'Elementul nu a putut fi restaurat.')
@@ -1099,9 +1141,11 @@ function TrashBin({ user }: { user: User }) {
 
   async function deleteItem(item: TrashItem) {
     if (!window.confirm(`Ștergeți definitiv „${item.label}”? Această acțiune nu poate fi anulată.`)) return
-    const url = item.itemType === 'file'
-      ? apiUrl(`/api/trash/files/${item.id}`)
-      : apiUrl(`/api/trash/records/${item.recordType}/${item.id}`)
+    const url = item.itemType === 'folder'
+      ? apiUrl(`/api/trash/folders/${item.id}`)
+      : item.itemType === 'file'
+        ? apiUrl(`/api/trash/files/${item.id}`)
+        : apiUrl(`/api/trash/records/${item.recordType}/${item.id}`)
     const response = await apiFetch(url, { method: 'DELETE', headers: sessionHeaders(user) })
     if (!response.ok) {
       setError((await response.json()).error || 'Elementul nu a putut fi șters definitiv.')
@@ -1116,7 +1160,7 @@ function TrashBin({ user }: { user: User }) {
 
   return (
     <>
-      <div className="page-heading"><div><span className="eyebrow">ADMINISTRARE</span><h1>Coș de gunoi</h1><p>Restaurare sau ștergere definitivă a fișierelor și înregistrărilor.</p></div></div>
+      <div className="page-heading"><div><span className="eyebrow">ADMINISTRARE</span><h1>Coș de gunoi</h1><p>Restaurare sau ștergere definitivă a fișierelor, mapelor și înregistrărilor.</p></div></div>
       {error && <div className="form-error">{error}</div>}
       <section className="panel records-panel">
         <div className="table-search"><div className="search-box"><Search size={16}/><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Căutare în coș"/></div></div>
@@ -2031,6 +2075,10 @@ function FileManager({ user }: { user: User }) {
     ownerId: string
     owner: string
     createdAt: string
+    deleted?: boolean
+    deletedAt?: string
+    deletedBy?: string
+    fileCount: number
   }
   type ManagedFile = {
     id: string
@@ -2074,8 +2122,8 @@ function FileManager({ user }: { user: User }) {
   const [compressionProgress, setCompressionProgress] = useState(0)
 
   const isAdmin = user.role === 'SUPER_ADMIN'
-  const ownedFolders = folders.filter((folder) => folder.ownerId === user.id)
-  const selectedFolder = folders.find((folder) => folder.id === selectedFolderId)
+  const ownedFolders = folders.filter((folder) => folder.ownerId === user.id && !folder.deleted)
+  const selectedFolder = folders.find((folder) => folder.id === selectedFolderId && !folder.deleted)
 
   const loadFiles = useCallback(async () => {
     setLoading(true)
@@ -2087,7 +2135,7 @@ function FileManager({ user }: { user: User }) {
       if (!folderResponse.ok || !fileResponse.ok) throw new Error('Nu s-au putut încărca documentele.')
       const loadedFolders = await folderResponse.json() as ManagedFolder[]
       setFolders(loadedFolders)
-      setSelectedFolderId((current) => loadedFolders.some((folder) => folder.id === current) ? current : '')
+      setSelectedFolderId((current) => loadedFolders.some((folder) => folder.id === current && !folder.deleted) ? current : '')
       setFiles(await fileResponse.json())
       setError('')
     } catch (loadError) {
@@ -2206,7 +2254,7 @@ function FileManager({ user }: { user: User }) {
           method: 'POST',
           headers: sessionHeaders(user, true),
           body: JSON.stringify({
-            name: selectedFile.name,
+            name: optimizedFile.name,
             type: optimizedFile.type || selectedFile.type,
             size: optimizedFile.size,
             folderId: selectedFolderId,
@@ -2252,6 +2300,18 @@ function FileManager({ user }: { user: User }) {
     else setError((await response.json()).error || 'Fișierul nu a putut fi restaurat.')
   }
 
+  async function moveFileToTrash(file: ManagedFile) {
+    if (!window.confirm(`Mutați fișierul „${file.name}” în coșul de gunoi? Îl veți putea restaura ulterior.`)) return
+    const response = await apiFetch(apiUrl(`/api/files/${file.id}/trash`), {
+      method: 'PUT',
+      headers: sessionHeaders(user),
+    })
+    if (response.ok) {
+      setSuccess(`Fișierul „${file.name}” a fost mutat în coșul de gunoi.`)
+      await loadFiles()
+    } else setError((await response.json()).error || 'Fișierul nu a putut fi mutat în coș.')
+  }
+
   async function deleteForever(file: ManagedFile) {
     if (!window.confirm(`Ștergeți definitiv fișierul „${file.name}” și copia din Google Drive? Acțiunea nu poate fi anulată.`)) return
     const response = await apiFetch(apiUrl(`/api/files/${file.id}`), {
@@ -2266,19 +2326,45 @@ function FileManager({ user }: { user: User }) {
   }
 
   async function deleteFolder(folder: ManagedFolder) {
-    const count = files.filter((file) => file.folderId === folder.id).length
-    if (!window.confirm(`Ștergeți definitiv dosarul „${folder.name}” și toate cele ${count} fișiere din el? Fișierele vor fi șterse și din Google Drive. Acțiunea nu poate fi anulată.`)) return
+    const count = folder.fileCount
+    if (!window.confirm(`Mutați dosarul „${folder.name}” și cele ${count} fișiere din el în coșul de gunoi? Le veți putea restaura ulterior.`)) return
+    const response = await apiFetch(apiUrl(`/api/files/folders/${folder.id}/trash`), {
+      method: 'PUT',
+      headers: sessionHeaders(user),
+    })
+    if (!response.ok) {
+      setError((await response.json()).error || 'Dosarul nu a putut fi mutat în coș.')
+      return
+    }
+    setSelectedFolderId('')
+    setFolderView(true)
+    setSuccess(`Dosarul „${folder.name}” a fost mutat în coșul de gunoi.`)
+    await loadFiles()
+  }
+
+  async function restoreFolder(folder: ManagedFolder) {
+    const response = await apiFetch(apiUrl(`/api/files/folders/${folder.id}/restore`), {
+      method: 'PUT',
+      headers: sessionHeaders(user),
+    })
+    if (response.ok) {
+      setSuccess(`Dosarul „${folder.name}” a fost restaurat.`)
+      await loadFiles()
+    } else setError((await response.json()).error || 'Dosarul nu a putut fi restaurat.')
+  }
+
+  async function deleteFolderForever(folder: ManagedFolder) {
+    const count = folder.fileCount
+    if (!window.confirm(`Ștergeți definitiv dosarul „${folder.name}” și toate cele ${count} fișiere din el? Copiile din Google Drive vor fi șterse. Acțiunea nu poate fi anulată.`)) return
     const response = await apiFetch(apiUrl(`/api/files/folders/${folder.id}`), {
       method: 'DELETE',
       headers: sessionHeaders(user),
     })
     if (!response.ok) {
-      setError((await response.json()).error || 'Dosarul și fișierele sale nu au putut fi șterse.')
+      setError((await response.json()).error || 'Dosarul și fișierele sale nu au putut fi șterse definitiv.')
       return
     }
-    setSelectedFolderId('')
-    setFolderView(true)
-    setSuccess(`Dosarul „${folder.name}” și ${count} fișiere au fost șterse definitiv din Google Drive.`)
+    setSuccess(`Dosarul „${folder.name}” și ${count} fișiere au fost șterse definitiv.`)
     await loadFiles()
   }
 
@@ -2320,6 +2406,7 @@ function FileManager({ user }: { user: User }) {
   )
   const visibleFolders = folders.filter((folder) =>
     (isAdmin || folder.ownerId === user.id) &&
+    (activeView === 'trash' ? Boolean(folder.deleted) : !folder.deleted) &&
     `${folder.name} ${folder.owner}`.toLowerCase().includes(search.toLowerCase())
   )
   return (
@@ -2349,7 +2436,7 @@ function FileManager({ user }: { user: User }) {
           {folderView && activeView === 'files' ? (
             <div className="folder-grid file-folder-grid">
               {loading ? <div className="empty-table loading-message"><LoadingSpinner/>Se încarcă dosarele…</div> : visibleFolders.map((folder) => {
-                const count = files.filter((file) => !file.deleted && file.folderId === folder.id).length
+                const count = folder.fileCount
                 return (
                   <article className="folder-card" key={folder.id}>
                     <button className="folder-card-open" onClick={() => { setSelectedFolderId(folder.id); setFolderView(false) }}>
@@ -2357,7 +2444,7 @@ function FileManager({ user }: { user: User }) {
                       <strong>{folder.name}</strong>
                       <span>{count} {count === 1 ? 'fișier' : 'fișiere'}{user.role === 'SUPER_ADMIN' && folder.ownerId !== user.id ? ` · ${folder.owner}` : ''}</span>
                     </button>
-                    {(folder.ownerId === user.id || user.role === 'SUPER_ADMIN') && <button className="icon-button folder-delete-button" aria-label={`Șterge dosarul ${folder.name} și fișierele sale`} onClick={() => void deleteFolder(folder)}><Trash2 size={15}/></button>}
+                    {(folder.ownerId === user.id || user.role === 'SUPER_ADMIN') && <button className="icon-button folder-delete-button" aria-label={`Mută dosarul ${folder.name} în coș`} onClick={() => void deleteFolder(folder)}><Trash2 size={15}/></button>}
                   </article>
                 )
               })}
@@ -2367,8 +2454,11 @@ function FileManager({ user }: { user: User }) {
           <div className="file-list">
             {loading
               ? <div className="empty-table loading-message"><LoadingSpinner/>Se încarcă fișierele…</div>
-              : visibleFiles.map((file) => <article className="file-row" key={file.id}><div className="file-icon"><FileText size={20}/></div><div className="file-info"><strong>{file.name}</strong><span>{file.owner} • {activeView === 'trash' ? file.folder : folders.find((folder) => folder.id === file.folderId)?.name || file.folder} • {formatSize(file.size)}</span></div><div className="row-actions">{activeView === 'trash' && (user.role === 'SUPER_ADMIN' || file.ownerId === user.id) && <button className="secondary-button" onClick={() => void restoreFile(file)}>Restaurează</button>}{activeView === 'files' && <button className="icon-button" aria-label={`Descarcă ${file.name}`} onClick={() => downloadFile(file)}><Download size={15}/></button>}{(user.role === 'SUPER_ADMIN' || file.ownerId === user.id) && <button className="icon-button" aria-label={`Șterge definitiv ${file.name}`} onClick={() => void deleteForever(file)}><Trash2 size={15}/></button>}</div></article>)}
-            {!loading && visibleFiles.length === 0 && <div className="empty-table">{activeView === 'trash' ? 'Coșul de gunoi este gol.' : 'Nu există fișiere în acest dosar.'}</div>}
+              : <>
+                  {activeView === 'trash' && visibleFolders.map((folder) => <article className="file-row" key={`folder-${folder.id}`}><div className="file-icon"><Folder size={20}/></div><div className="file-info"><strong>{folder.name}</strong><span>{folder.owner} • mapă cu {folder.fileCount} {folder.fileCount === 1 ? 'fișier' : 'fișiere'}</span></div><div className="row-actions">{(isAdmin || folder.ownerId === user.id) && <button className="secondary-button" onClick={() => void restoreFolder(folder)}>Restaurează</button>}{(isAdmin || folder.ownerId === user.id) && <button className="icon-button" aria-label={`Șterge definitiv mapa ${folder.name}`} onClick={() => void deleteFolderForever(folder)}><Trash2 size={15}/></button>}</div></article>)}
+                  {visibleFiles.map((file) => <article className="file-row" key={file.id}><div className="file-icon"><FileText size={20}/></div><div className="file-info"><strong>{file.name}</strong><span>{file.owner} • {activeView === 'trash' ? file.folder : folders.find((folder) => folder.id === file.folderId)?.name || file.folder} • {formatSize(file.size)}</span></div><div className="row-actions">{activeView === 'trash' && (isAdmin || file.ownerId === user.id) && <button className="secondary-button" onClick={() => void restoreFile(file)}>Restaurează</button>}{activeView === 'files' && <button className="icon-button" aria-label={`Descarcă ${file.name}`} onClick={() => downloadFile(file)}><Download size={15}/></button>}{(isAdmin || file.ownerId === user.id) && (activeView === 'trash' ? <button className="icon-button" aria-label={`Șterge definitiv ${file.name}`} onClick={() => void deleteForever(file)}><Trash2 size={15}/></button> : <button className="icon-button" aria-label={`Mută ${file.name} în coș`} onClick={() => void moveFileToTrash(file)}><Trash2 size={15}/></button>)}</div></article>)}
+                </>}
+            {!loading && visibleFiles.length === 0 && (activeView !== 'trash' || visibleFolders.length === 0) && <div className="empty-table">{activeView === 'trash' ? 'Coșul de gunoi este gol.' : 'Nu există fișiere în acest dosar.'}</div>}
           </div>
           )}
         </div>

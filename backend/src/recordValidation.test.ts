@@ -27,3 +27,16 @@ test('process-verbale and RAP require an image on creation', () => {
 test('record image input rejects non-image data URLs', () => {
   assert.equal(recordInputSchema.safeParse({ ...processRecord, imageData: 'data:image/svg+xml;base64,PHN2Zz4=' }).success, false)
 })
+
+test('aduceri silite payloads without process-only fields are valid', () => {
+  const parsed = recordInputSchema.safeParse({
+    title: 'Persoană de test',
+    number: '8824',
+    location: 'Chișinău',
+    registrationDate: '2026-11-25',
+    date: '2026-11-27',
+    status: 'ACTIV',
+  })
+
+  assert.equal(parsed.success, true)
+})

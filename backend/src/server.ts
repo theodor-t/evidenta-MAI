@@ -264,6 +264,26 @@ function assignedSector(req: AuthRequest, requestedSector?: string): string {
   return req.user.sectorId?.replace('sector-', 'Sector ') || 'Sector 1'
 }
 
+function recordInputError(error: z.ZodError): string {
+  const field = String(error.issues[0]?.path[0] || '')
+  const labels: Record<string, string> = {
+    title: 'persoană / obiect',
+    number: 'număr',
+    materialNumber: 'număr material R-2',
+    category: 'categorie',
+    documentType: 'tip document',
+    date: 'data',
+    registrationDate: 'data înregistrării',
+    location: 'loc',
+    sector: 'sector',
+    status: 'tip',
+    imageData: 'fotografie',
+  }
+  return labels[field]
+    ? `Câmpul „${labels[field]}” nu este valid.`
+    : 'Datele înregistrării nu sunt valide.'
+}
+
 app.get('/api/records/:type', requireAuth, (req: AuthRequest, res) => {
   const type = Array.isArray(req.params.type) ? req.params.type[0] : req.params.type
   if (!isRecordType(type)) {
@@ -291,7 +311,7 @@ app.post('/api/records/:type', requireAuth, (req: AuthRequest, res) => {
   }
   const parsed = recordInputSchema.safeParse(req.body)
   if (!parsed.success) {
-    res.status(400).json({ error: 'Datele înregistrării nu sunt valide' })
+    res.status(400).json({ error: recordInputError(parsed.error) })
     return
   }
   const body = parsed.data
@@ -344,7 +364,7 @@ app.put('/api/records/:type/:id', requireAuth, (req: AuthRequest, res) => {
   }
   const parsed = recordInputSchema.partial().safeParse(req.body)
   if (!parsed.success || Object.keys(parsed.data || {}).length === 0) {
-    res.status(400).json({ error: 'Datele înregistrării nu sunt valide' })
+    res.status(400).json({ error: parsed.success ? 'Datele înregistrării nu sunt valide' : recordInputError(parsed.error) })
     return
   }
   const body = parsed.data
@@ -1072,6 +1092,9 @@ interface ManagedFolder {
   owner: string
   driveFolderId?: string
   createdAt: string
+  deleted?: boolean
+  deletedAt?: string
+  deletedBy?: string
 }
 
 const managedFolders: ManagedFolder[] = []
@@ -1105,6 +1128,14 @@ function canAccessFile(req: AuthRequest, file: ManagedFile): boolean {
     (file.shareMode === 'users' && file.sharedUsers.includes(req.user.name))
 }
 
+function isFolderInTrash(folderId: string): boolean {
+  return managedFolders.some((folder) => folder.id === folderId && folder.deleted)
+}
+
+function folderFileCount(folderId: string): number {
+  return managedFiles.filter((file) => file.folderId === folderId).length
+}
+
 function publicManagedFolder(folder: ManagedFolder) {
   return {
     id: folder.id,
@@ -1112,6 +1143,10 @@ function publicManagedFolder(folder: ManagedFolder) {
     ownerId: folder.ownerId,
     owner: folder.owner,
     createdAt: folder.createdAt,
+    deleted: Boolean(folder.deleted),
+    deletedAt: folder.deletedAt,
+    deletedBy: folder.deletedBy,
+    fileCount: folderFileCount(folder.id),
   }
 }
 
@@ -1175,16 +1210,62 @@ app.delete('/api/files/folders/:id', requireAuth, async (req: AuthRequest, res) 
     res.status(403).json({ error: 'Puteți șterge doar dosarele proprii' })
     return
   }
-  const filesInFolder = managedFiles.filter((file) => file.folderId === folder.id)
+  if (!folder.deleted) {
+    res.status(409).json({ error: 'Mutați dosarul în coș înainte de ștergerea definitivă.' })
+    return
+  }
+  const filesInFolder = folderFileCount(folder.id)
+  if (!statePersistence && folder.driveFolderId && driveStorage) {
+    await driveStorage.removeFolder(folder.driveFolderId)
+  }
   for (let fileIndex = managedFiles.length - 1; fileIndex >= 0; fileIndex -= 1) {
     if (managedFiles[fileIndex].folderId === folder.id) managedFiles.splice(fileIndex, 1)
   }
   managedFolders.splice(index, 1)
-  if (!statePersistence && folder.driveFolderId && driveStorage) {
-    await driveStorage.removeFolder(folder.driveFolderId)
+  addAudit(req, 'Ștergere', 'Documente', `Dosarul ${folder.name} și ${filesInFolder} fișiere au fost șterse definitiv`)
+  res.json({ id: folder.id, deletedFiles: filesInFolder })
+})
+
+app.put('/api/files/folders/:id/trash', requireAuth, (req: AuthRequest, res) => {
+  const folder = managedFolders.find((item) => item.id === req.params.id)
+  if (!folder) {
+    res.status(404).json({ error: 'Dosarul nu a fost găsit' })
+    return
   }
-  addAudit(req, 'Ștergere', 'Documente', `Dosarul ${folder.name} și ${filesInFolder.length} fișiere au fost șterse definitiv`)
-  res.json({ id: folder.id, deletedFiles: filesInFolder.length })
+  if (!req.user || !can(req.user, 'files', 'delete') || (folder.ownerId !== req.user.id && req.user.role !== 'SUPER_ADMIN')) {
+    res.status(403).json({ error: 'Puteți muta doar dosarele proprii în coș' })
+    return
+  }
+  if (folder.deleted) {
+    res.status(409).json({ error: 'Dosarul este deja în coșul de gunoi.' })
+    return
+  }
+  folder.deleted = true
+  folder.deletedAt = new Date().toISOString()
+  folder.deletedBy = req.user.name
+  addAudit(req, 'Ștergere', 'Documente', `Dosarul ${folder.name} a fost mutat în coșul de gunoi`)
+  res.json(publicManagedFolder(folder))
+})
+
+app.put('/api/files/folders/:id/restore', requireAuth, (req: AuthRequest, res) => {
+  const folder = managedFolders.find((item) => item.id === req.params.id)
+  if (!folder) {
+    res.status(404).json({ error: 'Dosarul nu a fost găsit' })
+    return
+  }
+  if (!req.user || !can(req.user, 'files', 'delete') || (folder.ownerId !== req.user.id && req.user.role !== 'SUPER_ADMIN')) {
+    res.status(403).json({ error: 'Puteți restaura doar dosarele proprii' })
+    return
+  }
+  if (!folder.deleted) {
+    res.status(409).json({ error: 'Dosarul nu este în coșul de gunoi.' })
+    return
+  }
+  folder.deleted = false
+  folder.deletedAt = undefined
+  folder.deletedBy = undefined
+  addAudit(req, 'Restaurare', 'Documente', `Dosarul ${folder.name} a fost restaurat`)
+  res.json(publicManagedFolder(folder))
 })
 
 app.get('/api/files', requireAuth, (req: AuthRequest, res) => {
@@ -1192,7 +1273,9 @@ app.get('/api/files', requireAuth, (req: AuthRequest, res) => {
     res.status(403).json({ error: 'Nu aveți permisiunea de vizualizare a documentelor' })
     return
   }
-  res.json(managedFiles.filter((file) => canAccessFile(req, file)).map(publicManagedFile))
+  res.json(managedFiles
+    .filter((file) => canAccessFile(req, file) && !isFolderInTrash(file.folderId))
+    .map(publicManagedFile))
 })
 
 app.post('/api/files', requireAuth, async (req: AuthRequest, res) => {
@@ -1222,7 +1305,7 @@ app.post('/api/files', requireAuth, async (req: AuthRequest, res) => {
     res.status(400).json({ error: 'Dimensiunea fișierului nu corespunde sau depășește limita de 100 MB' })
     return
   }
-  const folder = managedFolders.find((item) => item.id === body.folderId && item.ownerId === user.id)
+  const folder = managedFolders.find((item) => item.id === body.folderId && item.ownerId === user.id && !item.deleted)
   if (!folder) {
     res.status(400).json({ error: 'Selectați unul dintre dosarele proprii' })
     return
@@ -1278,6 +1361,10 @@ app.put('/api/files/:id/trash', requireAuth, (req: AuthRequest, res) => {
     res.status(403).json({ error: 'Nu aveți permisiunea de ștergere' })
     return
   }
+  if (file.deleted || isFolderInTrash(file.folderId)) {
+    res.status(409).json({ error: 'Fișierul sau mapa care îl conține este deja în coș.' })
+    return
+  }
   file.deleted = true
   file.deletedAt = new Date().toISOString()
   file.deletedBy = req.user.name
@@ -1291,8 +1378,12 @@ app.put('/api/files/:id/restore', requireAuth, (req: AuthRequest, res) => {
     res.status(404).json({ error: 'Fișierul nu a fost găsit' })
     return
   }
-  if (!req.user || (!file.deleted) || (req.user.role !== 'SUPER_ADMIN' && file.ownerId !== req.user.id)) {
+  if (!req.user || !can(req.user, 'files', 'delete') || (req.user.role !== 'SUPER_ADMIN' && file.ownerId !== req.user.id)) {
     res.status(403).json({ error: 'Doar proprietarul sau administratorul poate restaura un fișier din coș' })
+    return
+  }
+  if (!file.deleted || isFolderInTrash(file.folderId)) {
+    res.status(409).json({ error: 'Fișierul nu poate fi restaurat separat cât timp mapa este în coș.' })
     return
   }
   file.deleted = false
@@ -1317,6 +1408,10 @@ app.delete('/api/files/:id', requireAuth, (req: AuthRequest, res) => {
     res.status(403).json({ error: 'Puteți șterge doar fișierele proprii' })
     return
   }
+  if (!file.deleted || isFolderInTrash(file.folderId)) {
+    res.status(409).json({ error: 'Mutați fișierul în coș înainte de ștergerea definitivă.' })
+    return
+  }
   const [deleted] = managedFiles.splice(index, 1)
   addAudit(req, 'Ștergere', 'Documente', `Fișierul ${deleted.name} a fost șters definitiv`)
   res.json(deleted)
@@ -1337,7 +1432,7 @@ app.get('/api/trash', requireAuth, (req: AuthRequest, res) => {
     deletedBy: record.deletedBy || 'Nespecificat',
     recordType: record.type,
   }))
-  const deletedFiles = managedFiles.filter((file) => file.deleted).map((file) => ({
+  const deletedFiles = managedFiles.filter((file) => file.deleted && !isFolderInTrash(file.folderId)).map((file) => ({
     id: file.id,
     itemType: 'file' as const,
     module: 'Documente',
@@ -1346,7 +1441,17 @@ app.get('/api/trash', requireAuth, (req: AuthRequest, res) => {
     deletedAt: file.deletedAt || file.createdAt,
     deletedBy: file.deletedBy || 'Nespecificat',
   }))
-  res.json([...deletedRecords, ...deletedFiles].sort((a, b) => b.deletedAt.localeCompare(a.deletedAt)))
+  const deletedFolders = managedFolders.filter((folder) => folder.deleted).map((folder) => ({
+    id: folder.id,
+    itemType: 'folder' as const,
+    module: 'Documente · mapă',
+    label: `${folder.name} (${folderFileCount(folder.id)} fișiere)`,
+    owner: folder.owner,
+    deletedAt: folder.deletedAt || folder.createdAt,
+    deletedBy: folder.deletedBy || 'Nespecificat',
+  }))
+  res.json([...deletedRecords, ...deletedFiles, ...deletedFolders]
+    .sort((a, b) => b.deletedAt.localeCompare(a.deletedAt)))
 })
 
 app.put('/api/trash/records/:type/:id/restore', requireAuth, (req: AuthRequest, res) => {
@@ -1391,6 +1496,10 @@ app.put('/api/trash/files/:id/restore', requireAuth, (req: AuthRequest, res) => 
     res.status(404).json({ error: 'Fișierul șters nu a fost găsit' })
     return
   }
+  if (isFolderInTrash(file.folderId)) {
+    res.status(409).json({ error: 'Restaurați mapa înainte de a restaura separat un fișier din ea.' })
+    return
+  }
   file.deleted = false
   file.deletedAt = undefined
   file.deletedBy = undefined
@@ -1408,9 +1517,53 @@ app.delete('/api/trash/files/:id', requireAuth, (req: AuthRequest, res) => {
     res.status(404).json({ error: 'Fișierul șters nu a fost găsit' })
     return
   }
+  if (isFolderInTrash(managedFiles[index].folderId)) {
+    res.status(409).json({ error: 'Ștergeți mapa din coș pentru a elimina fișierele incluse.' })
+    return
+  }
   const [deleted] = managedFiles.splice(index, 1)
   addAudit(req, 'Ștergere', 'Coș de gunoi', `Fișierul ${deleted.name} a fost șters definitiv`)
   res.json({ id: deleted.id })
+})
+
+app.put('/api/trash/folders/:id/restore', requireAuth, (req: AuthRequest, res) => {
+  if (!req.user || req.user.role !== 'SUPER_ADMIN') {
+    res.status(403).json({ error: 'Doar administratorul poate restaura dosare din coș' })
+    return
+  }
+  const folder = managedFolders.find((item) => item.id === req.params.id && item.deleted)
+  if (!folder) {
+    res.status(404).json({ error: 'Dosarul șters nu a fost găsit' })
+    return
+  }
+  folder.deleted = false
+  folder.deletedAt = undefined
+  folder.deletedBy = undefined
+  addAudit(req, 'Restaurare', 'Documente', `Dosarul ${folder.name} a fost restaurat`)
+  res.json(publicManagedFolder(folder))
+})
+
+app.delete('/api/trash/folders/:id', requireAuth, async (req: AuthRequest, res) => {
+  if (!req.user || req.user.role !== 'SUPER_ADMIN') {
+    res.status(403).json({ error: 'Doar administratorul poate șterge definitiv dosare' })
+    return
+  }
+  const index = managedFolders.findIndex((item) => item.id === req.params.id && item.deleted)
+  if (index < 0) {
+    res.status(404).json({ error: 'Dosarul șters nu a fost găsit' })
+    return
+  }
+  const folder = managedFolders[index]
+  const deletedFiles = folderFileCount(folder.id)
+  if (!statePersistence && folder.driveFolderId && driveStorage) {
+    await driveStorage.removeFolder(folder.driveFolderId)
+  }
+  for (let fileIndex = managedFiles.length - 1; fileIndex >= 0; fileIndex -= 1) {
+    if (managedFiles[fileIndex].folderId === folder.id) managedFiles.splice(fileIndex, 1)
+  }
+  managedFolders.splice(index, 1)
+  addAudit(req, 'Ștergere', 'Coș de gunoi', `Dosarul ${folder.name} și ${deletedFiles} fișiere au fost șterse definitiv`)
+  res.json({ id: folder.id, deletedFiles })
 })
 
 app.get('/api/statistics', requireAuth, (req: AuthRequest, res) => {
