@@ -237,7 +237,7 @@ function Login({ onLogin, branding, brandingError }: { onLogin: (user: User) => 
           login: managedUser.login,
           role: managedUser.role,
           sector: managedUser.sector,
-          position: managedUser.position || (managedUser.role === 'SUPER_ADMIN' ? 'Administrator aplicație' : managedUser.role === 'SECTOR_CHIEF' ? 'Șef de sector' : 'Utilizator'),
+          position: managedUser.position ?? (managedUser.role === 'SUPER_ADMIN' ? 'Administrator aplicație' : managedUser.role === 'SECTOR_CHIEF' ? 'Șef de sector' : 'Utilizator'),
           rank: managedUser.rank || '',
           phone: managedUser.phone || '',
         })
@@ -580,7 +580,6 @@ function Profile({ user, avatarData, avatarError, onAvatarChange, onUserChange }
   const [profileSaving, setProfileSaving] = useState(false)
   const [profileError, setProfileError] = useState('')
   const [profileSuccess, setProfileSuccess] = useState('')
-  const [login, setLogin] = useState('')
   const [firstName, setFirstName] = useState('')
   const [lastName, setLastName] = useState('')
   const [phone, setPhone] = useState('')
@@ -589,7 +588,6 @@ function Profile({ user, avatarData, avatarError, onAvatarChange, onUserChange }
 
   function openProfileEditor() {
     const [currentFirstName, ...remainingName] = user.name.split(' ')
-    setLogin(user.login)
     setFirstName(currentFirstName || '')
     setLastName(remainingName.join(' '))
     setPhone(user.phone)
@@ -603,7 +601,6 @@ function Profile({ user, avatarData, avatarError, onAvatarChange, onUserChange }
   async function saveProfile(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const payload = {
-      login: login.trim(),
       name: `${firstName.trim()} ${lastName.trim()}`.trim(),
       phone: phone.trim(),
       position: position.trim(),
@@ -699,7 +696,6 @@ function Profile({ user, avatarData, avatarError, onAvatarChange, onUserChange }
           <section className="modal-card" role="dialog" aria-modal="true" aria-labelledby="profile-edit-title">
             <div className="modal-heading"><div><span className="eyebrow">CONT PERSONAL</span><h2 id="profile-edit-title">Editează profilul</h2></div><button type="button" className="icon-button" disabled={profileSaving} aria-label="Închide" onClick={() => setEditOpen(false)}><X size={18}/></button></div>
             <form className="record-form" onSubmit={(event) => void saveProfile(event)}>
-              <label><span>Utilizator</span><input value={login} maxLength={80} required disabled={profileSaving} onChange={(event) => setLogin(event.target.value)}/></label>
               <label><span>Prenume</span><input value={firstName} maxLength={59} required disabled={profileSaving} onChange={(event) => setFirstName(event.target.value)}/></label>
               <label><span>Nume</span><input value={lastName} maxLength={59} required disabled={profileSaving} onChange={(event) => setLastName(event.target.value)}/></label>
               <label><span>Telefon</span><input value={phone} maxLength={40} disabled={profileSaving} onChange={(event) => setPhone(event.target.value)}/></label>
@@ -2598,7 +2594,7 @@ function FileManager({ user }: { user: User }) {
 }
 
 function UserManagement({ user }: { user: User }) {
-  type ManagedUser = { id: string; name: string; login: string; role: 'SUPER_ADMIN' | 'SECTOR_CHIEF' | 'USER'; sector: string; status: 'Activ' | 'Blocat' }
+  type ManagedUser = { id: string; name: string; login: string; role: 'SUPER_ADMIN' | 'SECTOR_CHIEF' | 'USER'; sector: string; status: 'Activ' | 'Blocat'; phone?: string; position?: string; rank?: string }
   const [users, setUsers] = useState<ManagedUser[]>([])
   const [search, setSearch] = useState('')
   const [dialogOpen, setDialogOpen] = useState(false)
@@ -2627,6 +2623,9 @@ function UserManagement({ user }: { user: User }) {
       role,
       sector: role === 'SUPER_ADMIN' ? 'Toate sectoarele' : String(form.get('sector') || 'Sector 1'),
       status: String(form.get('status') || 'Activ') as ManagedUser['status'],
+      phone: String(form.get('phone') || '').trim(),
+      position: String(form.get('position') || '').trim(),
+      rank: String(form.get('rank') || '').trim(),
     }
     const response = await apiFetch(editing ? apiUrl(`/api/users/${editing.id}`) : apiUrl('/api/users'), {
       method: editing ? 'PUT' : 'POST',
@@ -2677,6 +2676,9 @@ function UserManagement({ user }: { user: User }) {
               <label><span>Nume complet</span><input name="name" defaultValue={editing?.name || ''} required/></label>
               <label><span>Login</span><input name="login" defaultValue={editing?.login || ''} required/></label>
               <label><span>{editing ? 'Parolă nouă (opțional)' : 'Parolă'}</span><input name="password" type="password" minLength={editing ? 0 : 8} placeholder={editing ? 'Lasă gol pentru a păstra parola' : 'Cel puțin 8 caractere'} required={!editing}/></label>
+              <label><span>Funcție (opțional)</span><input name="position" defaultValue={editing?.position || ''}/></label>
+              <label><span>Grad (opțional)</span><input name="rank" defaultValue={editing?.rank || ''}/></label>
+              <label><span>Telefon (opțional)</span><input name="phone" type="tel" defaultValue={editing?.phone || ''}/></label>
               <label><span>Rol</span><select name="role" defaultValue={editing?.role || 'USER'}><option value="SUPER_ADMIN">Super administrator</option><option value="SECTOR_CHIEF">Șef de sector</option><option value="USER">Utilizator</option></select></label>
               <label><span>Sector</span><select name="sector" defaultValue={editing?.sector === 'Toate sectoarele' ? 'Sector 1' : editing?.sector || 'Sector 1'}><option>Sector 1</option><option>Sector 2</option><option>Sector 3</option><option>Sector 4</option></select></label>
               <label><span>Status</span><select name="status" defaultValue={editing?.status || 'Activ'}><option value="Activ">Activ</option><option value="Blocat">Blocat</option></select></label>

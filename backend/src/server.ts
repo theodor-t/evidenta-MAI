@@ -559,9 +559,9 @@ app.post('/api/users', requireAuth, (req: AuthRequest, res) => {
     sector: body.role === 'SUPER_ADMIN' ? 'Toate sectoarele' : body.sector?.trim() || 'Sector 1',
     status: body.status || 'Activ',
     passwordHash: bcrypt.hashSync(body.password.trim(), 10),
-    phone: '',
-    position: defaultPositionForRole(body.role || 'USER'),
-    rank: '',
+    phone: body.phone?.trim() || '',
+    position: body.position?.trim() || '',
+    rank: body.rank?.trim() || '',
   }
   managedUsers.unshift(user)
   addAudit(req, 'Creare', 'Administrare utilizatori', `Utilizatorul ${user.name} a fost creat`)
@@ -590,6 +590,9 @@ app.put('/api/users/:id', requireAuth, (req: AuthRequest, res) => {
   if (body.role !== undefined) user.role = body.role
   if (body.sector !== undefined) user.sector = body.role === 'SUPER_ADMIN' ? 'Toate sectoarele' : body.sector
   if (body.status !== undefined) user.status = body.status
+  if (body.phone !== undefined) user.phone = body.phone.trim()
+  if (body.position !== undefined) user.position = body.position.trim()
+  if (body.rank !== undefined) user.rank = body.rank.trim()
   if (body.password?.trim()) {
     if (body.password.trim().length < 8) {
       res.status(400).json({ error: 'Parola trebuie să aibă cel puțin 8 caractere' })
@@ -626,7 +629,7 @@ app.post('/api/auth/login', (req, res) => {
   addAudit(undefined, 'Autentificare', 'Securitate', 'Autentificare reușită', managedUser.name, managedUser.role)
   res.json({
     ...publicUser(managedUser),
-    position: managedUser.position || defaultPositionForRole(managedUser.role),
+    position: managedUser.position ?? defaultPositionForRole(managedUser.role),
     phone: managedUser.phone || '',
     rank: managedUser.rank || '',
     accessToken,
@@ -651,18 +654,13 @@ app.put('/api/profile', requireAuth, (req: AuthRequest, res) => {
   }
   const profileSchema = z.object({
     name: z.string().trim().min(1).max(120),
-    login: z.string().trim().min(1).max(80),
     phone: z.string().trim().max(40),
     position: z.string().trim().min(1).max(120),
     rank: z.string().trim().max(80),
   }).strict()
   const parsed = profileSchema.safeParse(req.body)
   if (!parsed.success) {
-    res.status(400).json({ error: 'Completați corect numele, utilizatorul și funcția.' })
-    return
-  }
-  if (managedUsers.some((item) => item.id !== user.id && item.login.toLowerCase() === parsed.data.login.toLowerCase())) {
-    res.status(409).json({ error: 'Există deja un utilizator cu acest login' })
+    res.status(400).json({ error: 'Completați corect numele și funcția.' })
     return
   }
   Object.assign(user, parsed.data)
