@@ -120,6 +120,61 @@ test('Google Drive repository uploads, downloads, and removes file content', asy
   assert.equal(await storage.remove('drive-file-1'), true)
 })
 
+test('Google Drive repository creates personal folders, uploads into them, moves assets, and deletes folders', async () => {
+  let uploadedParents: string[] = []
+  let folderCreated = false
+  let moveRequested = false
+  let folderDeleted = false
+  const client: GoogleApiClient = {
+    request: async (input, init = {}) => {
+      const url = String(input)
+      if (url.includes('/drive/v3/files?') && init.method !== 'POST') return jsonResponse({ files: [] })
+      if (url.includes('/drive/v3/files?fields=id') && init.method === 'POST') {
+        folderCreated = true
+        assert.deepEqual((JSON.parse(String(init.body)) as { parents: string[] }).parents, ['app-root'])
+        return jsonResponse({ id: 'personal-folder' })
+      }
+      if (url.includes('/upload/drive/v3/files?')) {
+        uploadedParents = (JSON.parse(String(init.body)) as { parents: string[] }).parents
+        return new Response(null, { status: 200, headers: { Location: 'https://upload.test/personal' } })
+      }
+      if (url === 'https://upload.test/personal') return jsonResponse({ id: 'drive-file' })
+      if (url.includes('/drive/v3/files/drive-file?fields=parents')) return jsonResponse({ parents: ['app-root'] })
+      if (url.includes('/drive/v3/files/drive-file?') && init.method === 'PATCH') {
+        const requestUrl = new URL(url)
+        assert.equal(requestUrl.searchParams.get('addParents'), 'personal-folder')
+        assert.equal(requestUrl.searchParams.get('removeParents'), 'app-root')
+        moveRequested = true
+        return jsonResponse({ id: 'drive-file', parents: ['personal-folder'] })
+      }
+      if (url.includes('/drive/v3/files/personal-folder?') && init.method === 'DELETE') {
+        folderDeleted = true
+        return new Response(null, { status: 204 })
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    },
+  }
+  const storage = new GoogleDriveRepository('app-root', client)
+  const folderId = await storage.createFolder('Personal', 'USR-1')
+  const content = new Uint8Array([1, 2, 3])
+  await storage.upload({
+    id: 'FILE-1',
+    parentFolderId: folderId,
+    name: 'image.png',
+    ownerId: 'USR-1',
+    sectorId: 'sector-1',
+    mimeType: 'image/png',
+    size: content.byteLength,
+  }, content)
+  await storage.move('drive-file', folderId)
+  await storage.removeFolder(folderId)
+
+  assert.equal(folderCreated, true)
+  assert.deepEqual(uploadedParents, ['personal-folder'])
+  assert.equal(moveRequested, true)
+  assert.equal(folderDeleted, true)
+})
+
 test('Google Drive repository rejects files over the configured size limit', async () => {
   const storage = new GoogleDriveRepository('folder-id', {
     request: async () => { throw new Error('No request should be made') },

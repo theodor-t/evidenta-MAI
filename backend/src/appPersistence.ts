@@ -8,11 +8,13 @@ export interface StateCollection {
   name: string
   read(): StateRecord[]
   replace(values: StateRecord[]): void
+  onDelete?(value: StateRecord): Promise<void>
 }
 
 interface AssetReference {
   $drive: string
   mimeType: string
+  parentFolderId?: string
 }
 
 const assetFields = new Set(['content', 'imageData', 'screenshotData', 'logoUrl'])
@@ -22,6 +24,7 @@ export class AppPersistence {
   private readonly baseline = new Map<string, Map<string, StateRecord>>()
   private readonly assetIds = new Map<string, string>()
   private readonly assetHashes = new Map<string, string>()
+  private readonly assetParents = new Map<string, string | undefined>()
 
   constructor(
     private readonly collections: StateCollection[],
@@ -66,11 +69,17 @@ export class AppPersistence {
         if (!old) await repository.create(stored)
         else if (JSON.stringify(old) !== JSON.stringify(stored)) {
           if (!await repository.update(stored.id, stored)) throw new Error(`Could not update ${collection.name} record`)
+          await this.removeStaleAssets(collection.name, stored.id, old, stored)
         }
       }
 
       for (const id of previous.keys()) {
-        if (!current.has(id)) await repository.delete(id)
+        if (!current.has(id)) {
+          const old = previous.get(id)!
+          await this.removeStaleAssets(collection.name, id, old)
+          await collection.onDelete?.(old)
+          if (!await repository.delete(id)) throw new Error(`Could not delete ${collection.name} record`)
+        }
       }
       this.baseline.set(collection.name, current)
     }
@@ -87,10 +96,14 @@ export class AppPersistence {
       const bytes = Buffer.from(match[2], 'base64')
       const hash = createHash('sha256').update(bytes).digest('hex')
       const assetKey = `${collection}:${value.id}:${fieldPath}`
+      const parentFolderId = typeof value.driveFolderId === 'string' ? value.driveFolderId : undefined
       let storageId = this.assetIds.get(assetKey)
+      const hadStoredFile = Boolean(storageId)
+      const previousParentFolderId = this.assetParents.get(assetKey)
       if (!storageId || this.assetHashes.get(assetKey) !== hash) {
         const file: StoredFile = {
           id: randomUUID(),
+          parentFolderId,
           name: `${collection}-${value.id}-${key}`,
           ownerId: typeof value.ownerId === 'string' ? value.ownerId : 'system',
           sectorId: typeof value.sector === 'string' ? value.sector : 'global',
@@ -102,10 +115,21 @@ export class AppPersistence {
           : await this.files.upload(file, bytes)
         storageId = saved.storageId
         if (!storageId) throw new Error('Google Drive did not return a file ID')
+        if (hadStoredFile && this.assetParents.has(assetKey) && previousParentFolderId !== parentFolderId) {
+          await this.files.move(storageId, parentFolderId)
+        }
         this.assetIds.set(assetKey, storageId)
         this.assetHashes.set(assetKey, hash)
+        this.assetParents.set(assetKey, parentFolderId)
+      } else if (this.assetParents.has(assetKey) && this.assetParents.get(assetKey) !== parentFolderId) {
+        await this.files.move(storageId, parentFolderId)
+        this.assetParents.set(assetKey, parentFolderId)
       }
-      parent[key] = { $drive: storageId, mimeType: match[1] } satisfies AssetReference
+      parent[key] = {
+        $drive: storageId,
+        mimeType: match[1],
+        ...(parentFolderId ? { parentFolderId } : {}),
+      } satisfies AssetReference
     })
     return stored
   }
@@ -123,9 +147,51 @@ export class AppPersistence {
       const assetKey = `${collection}:${value.id}:${fieldPath}`
       this.assetIds.set(assetKey, asset.$drive)
       this.assetHashes.set(assetKey, createHash('sha256').update(bytes).digest('hex'))
+      this.assetParents.set(assetKey, asset.parentFolderId)
       parent[key] = `data:${asset.mimeType};base64,${Buffer.from(bytes).toString('base64')}`
     })
     return result
+  }
+
+  private async removeStaleAssets(
+    collection: string,
+    recordId: string,
+    previous: StateRecord,
+    next?: StateRecord,
+  ): Promise<void> {
+    const retained = new Set<string>()
+    if (next) {
+      await this.walk(structuredClone(next), async (_parent, _key, _path) => {
+        const reference = _parent[_key]
+        if (reference && typeof reference === 'object' && '$drive' in reference) {
+          const storageId = (reference as AssetReference).$drive
+          if (typeof storageId === 'string') retained.add(storageId)
+        }
+      })
+    }
+
+    await this.walk(structuredClone(previous), async (parent, key, fieldPath) => {
+      const reference = parent[key]
+      if (!reference || typeof reference !== 'object' || !('$drive' in reference)) return
+      const asset = reference as AssetReference
+      if (typeof asset.$drive !== 'string' || retained.has(asset.$drive)) return
+      await this.files.remove(asset.$drive)
+      const assetKey = `${collection}:${recordId}:${fieldPath}`
+      this.assetIds.delete(assetKey)
+      this.assetHashes.delete(assetKey)
+      this.assetParents.delete(assetKey)
+    })
+
+    if (!next) {
+      const assetPrefix = `${collection}:${recordId}:`
+      for (const assetKey of this.assetIds.keys()) {
+        if (assetKey.startsWith(assetPrefix)) {
+          this.assetIds.delete(assetKey)
+          this.assetHashes.delete(assetKey)
+          this.assetParents.delete(assetKey)
+        }
+      }
+    }
   }
 
   private async walk(

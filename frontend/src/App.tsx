@@ -44,6 +44,7 @@ import {
 } from 'recharts'
 import logo from './assets/sigla.png'
 import JSZip from 'jszip'
+import { compressImageFile } from './imageCompression'
 import './App.css'
 
 type Role = 'SUPER_ADMIN' | 'SECTOR_CHIEF' | 'USER'
@@ -57,6 +58,18 @@ type User = {
   position: string
   rank: string
   phone: string
+}
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => {
+      if (typeof reader.result === 'string') resolve(reader.result)
+      else reject(new Error(`Fișierul „${file.name}” nu a putut fi citit.`))
+    }
+    reader.onerror = () => reject(new Error(`Fișierul „${file.name}” nu a putut fi citit.`))
+    reader.readAsDataURL(file)
+  })
 }
 
 type Branding = { appName: string; logoUrl: string }
@@ -564,33 +577,28 @@ function Profile({ user, avatarData, avatarError, onAvatarChange }: { user: User
   const [reading, setReading] = useState(false)
   const [saving, setSaving] = useState(false)
 
-  function uploadAvatar(event: React.ChangeEvent<HTMLInputElement>) {
+  async function uploadAvatar(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.currentTarget.files?.[0]
     if (!file) return
     setError('')
     setSuccess('')
-    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || file.size > 5 * 1024 * 1024) {
-      setError('Imaginea trebuie să fie PNG, JPG sau WebP și să nu depășească 5 MB.')
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || file.size > 20 * 1024 * 1024) {
+      setError('Imaginea trebuie să fie PNG, JPG sau WebP și să nu depășească 20 MB înainte de optimizare.')
       event.currentTarget.value = ''
       return
     }
-    setFileName(file.name)
     setReading(true)
-    const reader = new FileReader()
-    reader.onerror = () => {
-      setReading(false)
-      setError('Imaginea nu a putut fi citită.')
-    }
-    reader.onload = () => {
-      setReading(false)
-      if (typeof reader.result !== 'string') {
-        setError('Imaginea nu a putut fi citită.')
-        return
-      }
-      void saveAvatar(reader.result, file.name)
-    }
-    reader.readAsDataURL(file)
     event.currentTarget.value = ''
+    try {
+      const optimizedFile = await compressImageFile(file, { maxSizeMB: 0.5, maxWidthOrHeight: 512 })
+      const imageData = await readFileAsDataUrl(optimizedFile)
+      setFileName(`${file.name} · ${Math.max(1, Math.round(optimizedFile.size / 1024))} KB`)
+      setReading(false)
+      void saveAvatar(imageData, `${file.name} · ${Math.max(1, Math.round(optimizedFile.size / 1024))} KB`)
+    } catch (compressionError) {
+      setReading(false)
+      setError(compressionError instanceof Error ? compressionError.message : 'Imaginea nu a putut fi optimizată.')
+    }
   }
 
   async function saveAvatar(imageData: string | null, selectedName = '') {
@@ -623,8 +631,8 @@ function Profile({ user, avatarData, avatarError, onAvatarChange }: { user: User
       <div className="page-heading"><div><span className="eyebrow">CONT PERSONAL</span><h1>Profilul meu</h1><p>Informații despre cont și atribuiri.</p></div></div>
       <section className="profile-layout">
         <article className="profile-card"><div className="profile-cover"/><UserAvatar user={user} imageData={avatarData} className="profile-avatar"/><h2>{user.name}</h2><p>{user.position}</p><span className="status"><i/>Cont activ</span><div className="profile-avatar-controls">
-          <FilePicker id="profile-avatar-file" accept="image/png,image/jpeg,image/webp" fileName={fileName} hint="PNG, JPG sau WebP · maximum 5 MB" buttonText="Alege fotografia" disabled={saving || reading} onChange={uploadAvatar}/>
-          {(reading || saving) && <span className="upload-feedback" role="status"><LoadingSpinner/>{reading ? 'Se citește fotografia…' : 'Se salvează fotografia…'}</span>}
+          <FilePicker id="profile-avatar-file" accept="image/png,image/jpeg,image/webp" fileName={fileName} hint="PNG, JPG sau WebP · maximum 20 MB · optimizare automată" buttonText="Alege fotografia" disabled={saving || reading} onChange={uploadAvatar}/>
+          {(reading || saving) && <span className="upload-feedback" role="status"><LoadingSpinner/>{reading ? 'Se optimizează fotografia…' : 'Se salvează fotografia…'}</span>}
           {success && <span className="upload-success" role="status">{success}</span>}
           {avatarData && <button type="button" className="secondary-button" disabled={saving || reading} onClick={() => void saveAvatar(null)}>Elimină poza</button>}
           {(error || avatarError) && <span className="profile-avatar-error" role="alert">{error || avatarError}</span>}
@@ -642,6 +650,7 @@ function IssueReportsPage({ user }: { user: User }) {
   const [screenshotData, setScreenshotData] = useState<string | null>(null)
   const [screenshotName, setScreenshotName] = useState('')
   const [screenshotError, setScreenshotError] = useState('')
+  const [screenshotProcessing, setScreenshotProcessing] = useState(false)
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
   const [savingReportId, setSavingReportId] = useState<string | null>(null)
@@ -668,27 +677,26 @@ function IssueReportsPage({ user }: { user: User }) {
 
   useEffect(() => { void loadReports() }, [loadReports])
 
-  function uploadScreenshot(event: React.ChangeEvent<HTMLInputElement>) {
+  async function uploadScreenshot(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.currentTarget.files?.[0]
     if (!file) return
-    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || file.size > 5 * 1024 * 1024) {
-      setScreenshotError('Captura trebuie să fie PNG, JPG sau WebP și să nu depășească 5 MB.')
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || file.size > 20 * 1024 * 1024) {
+      setScreenshotError('Captura trebuie să fie PNG, JPG sau WebP și să nu depășească 20 MB înainte de optimizare.')
       event.currentTarget.value = ''
       return
     }
-    const reader = new FileReader()
-    reader.onerror = () => setScreenshotError('Captura nu a putut fi citită.')
-    reader.onload = () => {
-      if (typeof reader.result !== 'string') {
-        setScreenshotError('Captura nu a putut fi citită.')
-        return
-      }
-      setScreenshotData(reader.result)
-      setScreenshotName(file.name)
-      setScreenshotError('')
-    }
-    reader.readAsDataURL(file)
     event.currentTarget.value = ''
+    setScreenshotProcessing(true)
+    try {
+      const optimizedFile = await compressImageFile(file, { maxSizeMB: 1, maxWidthOrHeight: 1920 })
+      setScreenshotData(await readFileAsDataUrl(optimizedFile))
+      setScreenshotName(`${file.name} · ${Math.max(1, Math.round(optimizedFile.size / 1024))} KB`)
+      setScreenshotError('')
+    } catch (compressionError) {
+      setScreenshotError(compressionError instanceof Error ? compressionError.message : 'Captura nu a putut fi optimizată.')
+    } finally {
+      setScreenshotProcessing(false)
+    }
   }
 
   async function submitReport(event: React.FormEvent<HTMLFormElement>) {
@@ -759,11 +767,12 @@ function IssueReportsPage({ user }: { user: User }) {
           <label><span>Descriere</span><textarea value={description} maxLength={10_000} rows={5} required onChange={(event) => setDescription(event.target.value)} placeholder="Descrieți pașii și ce rezultat așteptați."/></label>
           <div className="issue-screenshot-field">
             <span>Captură de ecran (opțional)</span>
-            <FilePicker id="issue-screenshot-file" accept="image/png,image/jpeg,image/webp" fileName={screenshotName} hint="PNG, JPG sau WebP · maximum 5 MB" onChange={uploadScreenshot}/>
+            <FilePicker id="issue-screenshot-file" accept="image/png,image/jpeg,image/webp" fileName={screenshotName} hint="PNG, JPG sau WebP · maximum 20 MB · optimizare automată" disabled={screenshotProcessing || saving} onChange={uploadScreenshot}/>
+            {screenshotProcessing && <span className="upload-feedback" role="status"><LoadingSpinner/>Se optimizează captura…</span>}
             {screenshotError && <span className="issue-error" role="alert">{screenshotError}</span>}
             {screenshotData && <div className="issue-screenshot-preview"><img src={screenshotData} alt="Previzualizarea capturii atașate"/><button type="button" className="secondary-button" onClick={() => { setScreenshotData(null); setScreenshotName(''); setScreenshotError('') }}>Elimină captura</button></div>}
           </div>
-          <button type="submit" className="primary-button" disabled={saving}>{saving ? 'Se trimite…' : 'Trimite raportarea'}</button>
+          <button type="submit" className="primary-button" disabled={saving || screenshotProcessing}>{saving ? 'Se trimite…' : screenshotProcessing ? 'Se optimizează captura…' : 'Trimite raportarea'}</button>
         </form>
       </section>
       <section className="issue-reports">
@@ -1252,6 +1261,7 @@ function SettingsPage({ user, onBrandingChange }: { user: User; onBrandingChange
   const [error, setError] = useState('')
   const [saved, setSaved] = useState(false)
   const [logoFileName, setLogoFileName] = useState('')
+  const [logoProcessing, setLogoProcessing] = useState(false)
 
   const loadSettings = useCallback(async () => {
     try {
@@ -1266,29 +1276,28 @@ function SettingsPage({ user, onBrandingChange }: { user: User; onBrandingChange
 
   useEffect(() => { void loadSettings() }, [loadSettings])
 
-  function uploadLogo(event: React.ChangeEvent<HTMLInputElement>) {
+  async function uploadLogo(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.currentTarget.files?.[0]
     if (!file) return
-    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || file.size > 2 * 1024 * 1024) {
-      setError('Logo-ul trebuie să fie PNG, JPG sau WebP și să nu depășească 2 MB.')
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || file.size > 20 * 1024 * 1024) {
+      setError('Logo-ul trebuie să fie PNG, JPG sau WebP și să nu depășească 20 MB înainte de optimizare.')
       event.currentTarget.value = ''
       return
     }
-    const reader = new FileReader()
-    reader.onerror = () => setError('Logo-ul nu a putut fi citit.')
-    reader.onload = () => {
-      const logoData = reader.result
-      if (typeof logoData !== 'string') {
-        setError('Logo-ul nu a putut fi citit.')
-        return
-      }
+    event.currentTarget.value = ''
+    setLogoProcessing(true)
+    try {
+      const optimizedFile = await compressImageFile(file, { maxSizeMB: 0.5, maxWidthOrHeight: 1200 })
+      const logoData = await readFileAsDataUrl(optimizedFile)
       setSettings((current) => current ? { ...current, logoUrl: logoData } : current)
-      setLogoFileName(file.name)
+      setLogoFileName(`${file.name} · ${Math.max(1, Math.round(optimizedFile.size / 1024))} KB`)
       setError('')
       setSaved(false)
+    } catch (compressionError) {
+      setError(compressionError instanceof Error ? compressionError.message : 'Logo-ul nu a putut fi optimizat.')
+    } finally {
+      setLogoProcessing(false)
     }
-    reader.readAsDataURL(file)
-    event.currentTarget.value = ''
   }
 
   function updatePermission(role: EditableRole, resource: PermissionResource, action: PermissionAction, value: boolean) {
@@ -1356,7 +1365,7 @@ function SettingsPage({ user, onBrandingChange }: { user: User; onBrandingChange
             <div className="panel-heading"><div><span>IDENTITATE</span><h2>Aspectul aplicației</h2></div></div>
             <div className="settings-general">
               <label><span>Denumirea aplicației</span><input value={settings.appName} maxLength={80} required onChange={(event) => { setSettings({ ...settings, appName: event.target.value }); setSaved(false) }}/></label>
-              <div className="settings-upload-field"><span>Logo (PNG, JPG sau WebP; maximum 2 MB)</span><FilePicker id="branding-logo-file" accept="image/png,image/jpeg,image/webp" fileName={logoFileName} hint="Maximum 2 MB" onChange={uploadLogo}/></div>
+              <div className="settings-upload-field"><span>Logo (PNG, JPG sau WebP)</span><FilePicker id="branding-logo-file" accept="image/png,image/jpeg,image/webp" fileName={logoFileName} hint="Maximum 20 MB · optimizare automată" disabled={logoProcessing} onChange={uploadLogo}/>{logoProcessing && <span className="upload-feedback" role="status"><LoadingSpinner/>Se optimizează sigla…</span>}</div>
               <div className="settings-logo-preview"><img src={settings.logoUrl || logo} alt={`Previzualizare siglă ${settings.appName}`}/><span>Previzualizare</span>{settings.logoUrl && <button type="button" className="secondary-button" onClick={() => { setSettings({ ...settings, logoUrl: '' }); setLogoFileName(''); setSaved(false) }}>Elimină</button>}</div>
             </div>
           </section>
@@ -1396,7 +1405,7 @@ function SettingsPage({ user, onBrandingChange }: { user: User; onBrandingChange
 
           <div className="settings-save">
             {saved && <span role="status">Setările au fost salvate.</span>}
-            <button type="submit" className="primary-button">Salvează setările</button>
+            <button type="submit" className="primary-button" disabled={logoProcessing}>{logoProcessing ? 'Se optimizează sigla…' : 'Salvează setările'}</button>
           </div>
         </form>
       )}
@@ -1438,6 +1447,7 @@ function NotesPage({ user }: { user: User }) {
   const [imageError, setImageError] = useState('')
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
+  const [imageProcessing, setImageProcessing] = useState(false)
 
   const loadNotes = useCallback(async () => {
     try {
@@ -1475,27 +1485,26 @@ function NotesPage({ user }: { user: User }) {
     setEditorOpen(true)
   }
 
-  function uploadNoteImage(event: React.ChangeEvent<HTMLInputElement>) {
+  async function uploadNoteImage(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.currentTarget.files?.[0]
     if (!file) return
-    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || file.size > 5 * 1024 * 1024) {
-      setImageError('Imaginea trebuie să fie PNG, JPG sau WebP și să nu depășească 5 MB.')
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || file.size > 20 * 1024 * 1024) {
+      setImageError('Imaginea trebuie să fie PNG, JPG sau WebP și să nu depășească 20 MB înainte de optimizare.')
       event.currentTarget.value = ''
       return
     }
-    const reader = new FileReader()
-    reader.onerror = () => setImageError('Imaginea nu a putut fi citită.')
-    reader.onload = () => {
-      if (typeof reader.result !== 'string') {
-        setImageError('Imaginea nu a putut fi citită.')
-        return
-      }
-      setImageData(reader.result)
-      setImageFileName(file.name)
-      setImageError('')
-    }
-    reader.readAsDataURL(file)
     event.currentTarget.value = ''
+    setImageProcessing(true)
+    try {
+      const optimizedFile = await compressImageFile(file, { maxSizeMB: 1.5, maxWidthOrHeight: 1920 })
+      setImageData(await readFileAsDataUrl(optimizedFile))
+      setImageFileName(`${file.name} · ${Math.max(1, Math.round(optimizedFile.size / 1024))} KB`)
+      setImageError('')
+    } catch (compressionError) {
+      setImageError(compressionError instanceof Error ? compressionError.message : 'Imaginea nu a putut fi optimizată.')
+    } finally {
+      setImageProcessing(false)
+    }
   }
 
   async function saveNote(event: React.FormEvent<HTMLFormElement>) {
@@ -1596,11 +1605,12 @@ function NotesPage({ user }: { user: User }) {
               <label><span>Conținut</span><textarea value={content} maxLength={20_000} rows={8} required onChange={(event) => setContent(event.target.value)}/></label>
               <div className="personal-image-field">
                 <span>Imagine (opțional)</span>
-                <FilePicker id="note-image-file" accept="image/png,image/jpeg,image/webp" fileName={imageFileName} hint="PNG, JPG sau WebP · maximum 5 MB" onChange={uploadNoteImage}/>
+                <FilePicker id="note-image-file" accept="image/png,image/jpeg,image/webp" fileName={imageFileName} hint="PNG, JPG sau WebP · maximum 20 MB · optimizare automată" disabled={saving || imageProcessing} onChange={uploadNoteImage}/>
+                {imageProcessing && <span className="upload-feedback" role="status"><LoadingSpinner/>Se optimizează imaginea…</span>}
                 {imageError && <span className="personal-image-error" role="alert">{imageError}</span>}
                 {imageData && <div className="personal-image-preview"><img src={imageData} alt="Previzualizarea imaginii atașate"/><button type="button" className="secondary-button" onClick={() => { setImageData(null); setImageFileName(''); setImageError('') }}>Elimină imaginea</button></div>}
               </div>
-              <div className="modal-actions"><button type="button" className="secondary-button" onClick={() => setEditorOpen(false)}>Anulează</button><button type="submit" className="primary-button" disabled={saving}>{saving ? 'Se salvează…' : 'Salvează notița'}</button></div>
+              <div className="modal-actions"><button type="button" className="secondary-button" disabled={saving || imageProcessing} onClick={() => setEditorOpen(false)}>Anulează</button><button type="submit" className="primary-button" disabled={saving || imageProcessing}>{saving ? 'Se salvează…' : imageProcessing ? 'Se optimizează…' : 'Salvează notița'}</button></div>
             </form>
           </section>
         </div>
@@ -2015,12 +2025,21 @@ function NotificationsPage({ user, onUnreadChange }: { user: User; onUnreadChang
 }
 
 function FileManager({ user }: { user: User }) {
+  type ManagedFolder = {
+    id: string
+    name: string
+    ownerId: string
+    owner: string
+    createdAt: string
+  }
   type ManagedFile = {
     id: string
     name: string
     type: string
     size: number
+    folderId: string
     folder: string
+    ownerId: string
     sector: string
     owner: string
     sharedWith: string[]
@@ -2029,10 +2048,10 @@ function FileManager({ user }: { user: User }) {
     deleted: boolean
     content: string
   }
-  const [folders, setFolders] = useState<string[]>([])
+  const [folders, setFolders] = useState<ManagedFolder[]>([])
   const [files, setFiles] = useState<ManagedFile[]>([])
   const [activeView, setActiveView] = useState<'files' | 'trash'>('files')
-  const [selectedFolder, setSelectedFolder] = useState('Dosare 2026')
+  const [selectedFolderId, setSelectedFolderId] = useState('')
   const [folderView, setFolderView] = useState(true)
   const [search, setSearch] = useState('')
   const [uploadOpen, setUploadOpen] = useState(false)
@@ -2044,12 +2063,19 @@ function FileManager({ user }: { user: User }) {
   const [availableUsers, setAvailableUsers] = useState<{ name: string }[]>([])
   const [folderOpen, setFolderOpen] = useState(false)
   const [folderName, setFolderName] = useState('')
+  const [folderSaving, setFolderSaving] = useState(false)
   const [error, setError] = useState('')
   const [success, setSuccess] = useState('')
   const [loading, setLoading] = useState(true)
   const [uploading, setUploading] = useState(false)
   const [uploadProgress, setUploadProgress] = useState(0)
   const [uploadError, setUploadError] = useState('')
+  const [uploadStage, setUploadStage] = useState<'compressing' | 'reading' | 'uploading'>('compressing')
+  const [compressionProgress, setCompressionProgress] = useState(0)
+
+  const isAdmin = user.role === 'SUPER_ADMIN'
+  const ownedFolders = folders.filter((folder) => folder.ownerId === user.id)
+  const selectedFolder = folders.find((folder) => folder.id === selectedFolderId)
 
   const loadFiles = useCallback(async () => {
     setLoading(true)
@@ -2059,7 +2085,9 @@ function FileManager({ user }: { user: User }) {
         apiFetch(apiUrl('/api/files'), { headers: sessionHeaders(user) }),
       ])
       if (!folderResponse.ok || !fileResponse.ok) throw new Error('Nu s-au putut încărca documentele.')
-      setFolders(await folderResponse.json())
+      const loadedFolders = await folderResponse.json() as ManagedFolder[]
+      setFolders(loadedFolders)
+      setSelectedFolderId((current) => loadedFolders.some((folder) => folder.id === current) ? current : '')
       setFiles(await fileResponse.json())
       setError('')
     } catch (loadError) {
@@ -2088,11 +2116,19 @@ function FileManager({ user }: { user: User }) {
   }, [user])
 
   async function createFolder() {
-    if (user.role !== 'SUPER_ADMIN') return
+    setError('')
     setFolderOpen(true)
   }
 
   function openUploadDialog() {
+    const targetFolderId = selectedFolderId && ownedFolders.some((folder) => folder.id === selectedFolderId)
+      ? selectedFolderId
+      : ownedFolders[0]?.id
+    if (!targetFolderId) {
+      setError('Creați mai întâi un dosar personal pentru a încărca fișiere.')
+      return
+    }
+    setSelectedFolderId(targetFolderId)
     setSelectedFiles([])
     setUploadMode('files')
     setUploadError('')
@@ -2105,23 +2141,38 @@ function FileManager({ user }: { user: User }) {
     event.preventDefault()
     const name = folderName.trim()
     if (!name) return
-    const response = await apiFetch(apiUrl('/api/files/folders'), {
-      method: 'POST',
-      headers: sessionHeaders(user, true),
-      body: JSON.stringify({ name: name.trim() }),
-    })
-    if (!response.ok) {
-      setError((await response.json()).error || 'Dosarul nu a putut fi creat.')
-      return
+    setFolderSaving(true)
+    try {
+      const response = await apiFetch(apiUrl('/api/files/folders'), {
+        method: 'POST',
+        headers: sessionHeaders(user, true),
+        body: JSON.stringify({ name }),
+      })
+      if (!response.ok) {
+        setError((await response.json()).error || 'Dosarul nu a putut fi creat.')
+        return
+      }
+      const createdFolder = await response.json() as ManagedFolder
+      setError('')
+      setSuccess(`Dosarul „${createdFolder.name}” a fost creat.`)
+      setFolderOpen(false)
+      setFolderName('')
+      await loadFiles()
+      setSelectedFolderId(createdFolder.id)
+      setFolderView(false)
+    } catch (createError) {
+      setError(createError instanceof Error ? createError.message : 'Dosarul nu a putut fi creat.')
+    } finally {
+      setFolderSaving(false)
     }
-    setError('')
-    setFolderOpen(false)
-    setFolderName('')
-    await loadFiles()
   }
 
   async function uploadFile(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    if (!selectedFolderId || !ownedFolders.some((folder) => folder.id === selectedFolderId)) {
+      setUploadError('Selectați un dosar personal înainte de încărcare.')
+      return
+    }
     if (selectedFiles.length === 0) {
       setUploadError(uploadMode === 'folder' ? 'Selectați o mapă.' : 'Selectați cel puțin un fișier.')
       return
@@ -2133,25 +2184,32 @@ function FileManager({ user }: { user: User }) {
     }
     setUploading(true)
     setUploadProgress(0)
+    setCompressionProgress(0)
     setUploadError('')
     setSuccess('')
     try {
+      let totalBytesSaved = 0
       for (let index = 0; index < selectedFiles.length; index += 1) {
         const selectedFile = selectedFiles[index]
-        const content = await new Promise<string>((resolve, reject) => {
-          const reader = new FileReader()
-          reader.onload = () => resolve(String(reader.result))
-          reader.onerror = () => reject(new Error(`Fișierul „${selectedFile.name}” nu a putut fi citit.`))
-          reader.readAsDataURL(selectedFile)
+        setUploadStage('compressing')
+        setCompressionProgress(0)
+        const optimizedFile = await compressImageFile(selectedFile, {
+          maxSizeMB: 2,
+          maxWidthOrHeight: 2048,
+          onProgress: (progress) => setCompressionProgress(Math.round(progress)),
         })
+        totalBytesSaved += Math.max(0, selectedFile.size - optimizedFile.size)
+        setUploadStage('reading')
+        const content = await readFileAsDataUrl(optimizedFile)
+        setUploadStage('uploading')
         const response = await apiFetch(apiUrl('/api/files'), {
           method: 'POST',
           headers: sessionHeaders(user, true),
           body: JSON.stringify({
             name: selectedFile.name,
-            type: selectedFile.type,
-            size: selectedFile.size,
-            folder: selectedFolder,
+            type: optimizedFile.type || selectedFile.type,
+            size: optimizedFile.size,
+            folderId: selectedFolderId,
             sector: user.sector.includes('Sector') ? user.sector : 'Sector 1',
             sharedWith,
             shareMode,
@@ -2175,22 +2233,14 @@ function FileManager({ user }: { user: User }) {
       setUploadOpen(false)
       setSelectedFiles([])
       setSharedWith([])
-      setSuccess(`${completedCount} ${completedCount === 1 ? 'fișier a fost încărcat' : 'fișiere au fost încărcate'} cu succes.`)
+      const savedMessage = totalBytesSaved > 0 ? ` S-au economisit ${formatSize(totalBytesSaved)} prin optimizarea imaginilor.` : ''
+      setSuccess(`${completedCount} ${completedCount === 1 ? 'fișier a fost încărcat' : 'fișiere au fost încărcate'} cu succes.${savedMessage}`)
       await loadFiles()
     } catch (uploadFailure) {
       setUploadError(uploadFailure instanceof Error ? uploadFailure.message : 'Fișierele nu au putut fi încărcate.')
     } finally {
       setUploading(false)
     }
-  }
-
-  async function moveToTrash(file: ManagedFile) {
-    const response = await apiFetch(apiUrl(`/api/files/${file.id}/trash`), {
-      method: 'PUT',
-      headers: sessionHeaders(user),
-    })
-    if (response.ok) await loadFiles()
-    else setError((await response.json()).error || 'Fișierul nu a putut fi mutat în coș.')
   }
 
   async function restoreFile(file: ManagedFile) {
@@ -2203,13 +2253,33 @@ function FileManager({ user }: { user: User }) {
   }
 
   async function deleteForever(file: ManagedFile) {
-    if (!window.confirm(`Ștergeți definitiv fișierul ${file.name}?`)) return
+    if (!window.confirm(`Ștergeți definitiv fișierul „${file.name}” și copia din Google Drive? Acțiunea nu poate fi anulată.`)) return
     const response = await apiFetch(apiUrl(`/api/files/${file.id}`), {
       method: 'DELETE',
       headers: sessionHeaders(user),
     })
-    if (response.ok) await loadFiles()
+    if (response.ok) {
+      setSuccess(`Fișierul „${file.name}” a fost șters definitiv din Google Drive.`)
+      await loadFiles()
+    }
     else setError((await response.json()).error || 'Fișierul nu a putut fi șters definitiv.')
+  }
+
+  async function deleteFolder(folder: ManagedFolder) {
+    const count = files.filter((file) => file.folderId === folder.id).length
+    if (!window.confirm(`Ștergeți definitiv dosarul „${folder.name}” și toate cele ${count} fișiere din el? Fișierele vor fi șterse și din Google Drive. Acțiunea nu poate fi anulată.`)) return
+    const response = await apiFetch(apiUrl(`/api/files/folders/${folder.id}`), {
+      method: 'DELETE',
+      headers: sessionHeaders(user),
+    })
+    if (!response.ok) {
+      setError((await response.json()).error || 'Dosarul și fișierele sale nu au putut fi șterse.')
+      return
+    }
+    setSelectedFolderId('')
+    setFolderView(true)
+    setSuccess(`Dosarul „${folder.name}” și ${count} fișiere au fost șterse definitiv din Google Drive.`)
+    await loadFiles()
   }
 
   function downloadFile(file: ManagedFile) {
@@ -2238,58 +2308,66 @@ function FileManager({ user }: { user: User }) {
     const url = URL.createObjectURL(archive)
     const link = document.createElement('a')
     link.href = url
-    link.download = `${selectedFolder}.zip`
+    link.download = `${selectedFolder?.name || 'toate-fisierele'}.zip`
     link.click()
     URL.revokeObjectURL(url)
   }
 
   const visibleFiles = files.filter((file) =>
     (activeView === 'trash' ? file.deleted : !file.deleted) &&
-    (selectedFolder === '' || file.folder === selectedFolder) &&
+    (selectedFolderId === '' || file.folderId === selectedFolderId) &&
     `${file.name} ${file.owner} ${file.sector}`.toLowerCase().includes(search.toLowerCase())
+  )
+  const visibleFolders = folders.filter((folder) =>
+    (isAdmin || folder.ownerId === user.id) &&
+    `${folder.name} ${folder.owner}`.toLowerCase().includes(search.toLowerCase())
   )
   return (
     <>
-      <div className="page-heading file-page-heading"><div><span className="eyebrow">SPAȚIU PRIVAT</span><h1>Documente</h1><p>Fișierele din {user.sector}</p></div><div className="heading-actions"><button className="primary-button" onClick={openUploadDialog}><Upload size={17}/> Încarcă fișier</button></div></div>
+      <div className="page-heading file-page-heading"><div><span className="eyebrow">SPAȚIU PERSONAL</span><h1>Documente</h1><p>Dosarele create de dumneavoastră și fișierele personale.</p></div><div className="heading-actions"><button className="secondary-button" onClick={() => void createFolder()}><Plus size={17}/> Dosar nou</button><button className="primary-button" disabled={ownedFolders.length === 0} onClick={openUploadDialog}><Upload size={17}/> Încarcă fișier</button></div></div>
       {error && <div className="form-error">{error}</div>}
       {success && <div className="form-success" role="status">{success}</div>}
       <section className="file-manager">
         <aside className="file-sidebar">
-          <strong>Acasă</strong>
-          <button className={activeView === 'files' ? 'active' : ''} onClick={() => { setActiveView('files'); setFolderView(true) }}><Folder size={17}/> Dosarul meu</button>
-          <button onClick={() => { setActiveView('files'); setSelectedFolder(''); setFolderView(false) }}><Folder size={17}/> Recent</button>
-          <button className={activeView === 'trash' ? 'active' : ''} onClick={() => { setActiveView('trash'); setFolderView(false) }}><Trash2 size={17}/> Coș de gunoi</button>
-          {user.role === 'SUPER_ADMIN' && <button onClick={() => void createFolder()}><Plus size={17}/> Dosar nou</button>}
+          <strong>SPAȚIU PERSONAL</strong>
+          <button className={activeView === 'files' && (folderView || Boolean(selectedFolderId)) ? 'active' : ''} onClick={() => { setActiveView('files'); setFolderView(true); setSelectedFolderId('') }}><Folder size={17}/> Dosarele mele</button>
+          <button className={activeView === 'files' && !folderView && !selectedFolderId ? 'active' : ''} onClick={() => { setActiveView('files'); setSelectedFolderId(''); setFolderView(false) }}><FileText size={17}/> Toate fișierele</button>
+          <button className={activeView === 'trash' ? 'active' : ''} onClick={() => { setActiveView('trash'); setFolderView(false); setSelectedFolderId('') }}><Trash2 size={17}/> Coș de gunoi</button>
+          <button onClick={() => void createFolder()}><Plus size={17}/> Dosar nou</button>
         </aside>
         <div className="file-main">
           <div className="mobile-file-actions">
-            <button className={activeView === 'files' ? 'active' : ''} onClick={() => { setActiveView('files'); setFolderView(true) }}><Folder size={16}/> Dosarul meu</button>
-            <button onClick={() => { setActiveView('files'); setSelectedFolder(''); setFolderView(false) }}><Folder size={16}/> Recent</button>
-            <button className={activeView === 'trash' ? 'active' : ''} onClick={() => { setActiveView('trash'); setFolderView(false) }}><Trash2 size={16}/> Coș de gunoi</button>
-            {user.role === 'SUPER_ADMIN' && <button onClick={() => void createFolder()}><Plus size={16}/> Dosar nou</button>}
+            <button className={activeView === 'files' && (folderView || Boolean(selectedFolderId)) ? 'active' : ''} onClick={() => { setActiveView('files'); setFolderView(true); setSelectedFolderId('') }}><Folder size={16}/> Dosarele mele</button>
+            <button className={activeView === 'files' && !folderView && !selectedFolderId ? 'active' : ''} onClick={() => { setActiveView('files'); setSelectedFolderId(''); setFolderView(false) }}><FileText size={16}/> Toate fișierele</button>
+            <button className={activeView === 'trash' ? 'active' : ''} onClick={() => { setActiveView('trash'); setFolderView(false); setSelectedFolderId('') }}><Trash2 size={16}/> Coș de gunoi</button>
+            <button onClick={() => void createFolder()}><Plus size={16}/> Dosar nou</button>
           </div>
           <div className="file-toolbar">
-            <div>{folderView ? <button className="new-button" onClick={openUploadDialog}><Plus size={16}/> Nou</button> : <button className="new-button" onClick={() => setFolderView(true)}><ChevronRight size={16}/> Înapoi</button>}</div>
-            <div className="file-toolbar-actions">{!folderView && <button className="secondary-button" onClick={() => void downloadFolder()}><Download size={15}/> Descarcă mapa</button>}<div className="search-box"><Search size={16}/><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Căutare fișiere" /></div></div>
+            <div className="file-location">{folderView ? <button className="new-button" onClick={() => void createFolder()}><Plus size={16}/> Dosar nou</button> : <><button className="new-button" onClick={() => { setFolderView(true); setSelectedFolderId('') }}><ChevronRight size={16}/> Dosarele mele</button><strong>{activeView === 'trash' ? 'Coș de gunoi' : selectedFolder?.name || 'Toate fișierele'}</strong></>}</div>
+            <div className="file-toolbar-actions">{!folderView && activeView === 'files' && <button className="secondary-button" onClick={() => void downloadFolder()}><Download size={15}/> Descarcă ZIP</button>}<div className="search-box"><Search size={16}/><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Căutare fișiere sau dosare" /></div></div>
           </div>
           {folderView && activeView === 'files' ? (
             <div className="folder-grid file-folder-grid">
-              {loading ? <div className="empty-table loading-message"><LoadingSpinner/>Se încarcă dosarele…</div> : folders.map((folder) => {
-                const count = files.filter((file) => !file.deleted && file.folder === folder).length
+              {loading ? <div className="empty-table loading-message"><LoadingSpinner/>Se încarcă dosarele…</div> : visibleFolders.map((folder) => {
+                const count = files.filter((file) => !file.deleted && file.folderId === folder.id).length
                 return (
-                  <button className="folder-card" key={folder} onClick={() => { setSelectedFolder(folder); setFolderView(false) }}>
-                    <Folder size={38} fill="#dbeafe" color="#2563eb"/>
-                    <strong>{folder}</strong>
-                    <span>{count} {count === 1 ? 'fișier' : 'fișiere'}</span>
-                  </button>
+                  <article className="folder-card" key={folder.id}>
+                    <button className="folder-card-open" onClick={() => { setSelectedFolderId(folder.id); setFolderView(false) }}>
+                      <Folder size={38} fill="#dbeafe" color="#2563eb"/>
+                      <strong>{folder.name}</strong>
+                      <span>{count} {count === 1 ? 'fișier' : 'fișiere'}{user.role === 'SUPER_ADMIN' && folder.ownerId !== user.id ? ` · ${folder.owner}` : ''}</span>
+                    </button>
+                    {(folder.ownerId === user.id || user.role === 'SUPER_ADMIN') && <button className="icon-button folder-delete-button" aria-label={`Șterge dosarul ${folder.name} și fișierele sale`} onClick={() => void deleteFolder(folder)}><Trash2 size={15}/></button>}
+                  </article>
                 )
               })}
+              {!loading && visibleFolders.length === 0 && <div className="empty-table">{ownedFolders.length === 0 ? 'Nu aveți încă dosare. Creați un dosar personal ca să începeți.' : 'Nu există dosare care să corespundă căutării.'}<button type="button" className="secondary-button" onClick={() => void createFolder()}><Plus size={15}/> Creează dosar</button></div>}
             </div>
           ) : (
           <div className="file-list">
             {loading
               ? <div className="empty-table loading-message"><LoadingSpinner/>Se încarcă fișierele…</div>
-              : visibleFiles.map((file) => <article className="file-row" key={file.id}><div className="file-icon"><FileText size={20}/></div><div className="file-info"><strong>{file.name}</strong><span>{file.owner} • {file.sector} • {formatSize(file.size)}</span></div><div className="row-actions">{activeView === 'trash' ? <>{(user.role === 'SUPER_ADMIN' || file.owner === user.name) && <button className="secondary-button" onClick={() => void restoreFile(file)}>Restaurează</button>}{user.role === 'SUPER_ADMIN' && <button className="icon-button" aria-label="Ștergere definitivă" onClick={() => void deleteForever(file)}><Trash2 size={15}/></button>}</> : <><button className="icon-button" aria-label="Vizualizare și descărcare" onClick={() => downloadFile(file)}><Download size={15}/></button><button className="icon-button" aria-label="Ștergere" onClick={() => void moveToTrash(file)}><Trash2 size={15}/></button></>}</div></article>)}
+              : visibleFiles.map((file) => <article className="file-row" key={file.id}><div className="file-icon"><FileText size={20}/></div><div className="file-info"><strong>{file.name}</strong><span>{file.owner} • {activeView === 'trash' ? file.folder : folders.find((folder) => folder.id === file.folderId)?.name || file.folder} • {formatSize(file.size)}</span></div><div className="row-actions">{activeView === 'trash' && (user.role === 'SUPER_ADMIN' || file.ownerId === user.id) && <button className="secondary-button" onClick={() => void restoreFile(file)}>Restaurează</button>}{activeView === 'files' && <button className="icon-button" aria-label={`Descarcă ${file.name}`} onClick={() => downloadFile(file)}><Download size={15}/></button>}{(user.role === 'SUPER_ADMIN' || file.ownerId === user.id) && <button className="icon-button" aria-label={`Șterge definitiv ${file.name}`} onClick={() => void deleteForever(file)}><Trash2 size={15}/></button>}</div></article>)}
             {!loading && visibleFiles.length === 0 && <div className="empty-table">{activeView === 'trash' ? 'Coșul de gunoi este gol.' : 'Nu există fișiere în acest dosar.'}</div>}
           </div>
           )}
@@ -2300,7 +2378,7 @@ function FileManager({ user }: { user: User }) {
           <section className="modal-card" role="dialog" aria-modal="true">
             <div className="modal-heading"><div><span className="eyebrow">DOCUMENT NOU</span><h2>Încărcare fișier</h2></div><button className="icon-button" disabled={uploading} onClick={() => setUploadOpen(false)}><X size={18}/></button></div>
             <form className="record-form" onSubmit={uploadFile}>
-              <label><span>Dosar</span><select value={selectedFolder} disabled={uploading} onChange={(event) => setSelectedFolder(event.target.value)}>{folders.map((folder) => <option key={folder}>{folder}</option>)}</select></label>
+              <label><span>Dosar personal</span><select value={selectedFolderId} disabled={uploading} onChange={(event) => setSelectedFolderId(event.target.value)}>{ownedFolders.map((folder) => <option key={folder.id} value={folder.id}>{folder.name}</option>)}</select></label>
               <label><span>Tip încărcare</span><select value={uploadMode} disabled={uploading} onChange={(event) => { setUploadMode(event.target.value as 'files' | 'folder'); setSelectedFiles([]); setUploadError('') }}><option value="files">Fișiere individuale</option><option value="folder">Toată mapa din Windows</option></select></label>
               <div className="file-upload-field">
                 <span>{uploadMode === 'folder' ? 'Mapă' : 'Fișiere'}</span>
@@ -2310,7 +2388,7 @@ function FileManager({ user }: { user: User }) {
                   multiple
                   directory={uploadMode === 'folder'}
                   fileName={selectedFiles.length ? `${selectedFiles.length} ${selectedFiles.length === 1 ? 'fișier selectat' : 'fișiere selectate'}` : 'Niciun fișier selectat'}
-                  hint={uploadMode === 'folder' ? 'Alegeți mapa; fișierele din ea se vor încărca.' : 'Selectați unul sau mai multe fișiere · maximum 100 MB fiecare'}
+                  hint={uploadMode === 'folder' ? 'Alegeți mapa; imaginile se optimizează automat, documentele rămân originale.' : 'Maximum 100 MB fiecare · imaginile se optimizează, documentele rămân originale'}
                   buttonText={uploadMode === 'folder' ? 'Alege mapa' : 'Alege fișiere'}
                   disabled={uploading}
                   onChange={(event) => {
@@ -2323,26 +2401,26 @@ function FileManager({ user }: { user: User }) {
               {selectedFiles.length > 0 && <div className="selected-files-list">{selectedFiles.slice(0, 3).map((file) => <span key={`${file.name}-${file.lastModified}`}>{file.webkitRelativePath || file.name}</span>)}{selectedFiles.length > 3 && <span>și încă {selectedFiles.length - 3} fișiere</span>}</div>}
               {uploadError && <div className="form-error form-wide" role="alert">{uploadError}</div>}
               {uploading && <div className="upload-progress-wrap" role="status" aria-live="polite">
-                <span><LoadingSpinner/>Se încarcă fișierul {Math.min(uploadProgress + 1, selectedFiles.length)} din {selectedFiles.length}…</span>
-                <progress className="upload-progress" value={uploadProgress} max={selectedFiles.length}/>
+                <span><LoadingSpinner/>{uploadStage === 'compressing' ? `Se optimizează fișierul ${Math.min(uploadProgress + 1, selectedFiles.length)} din ${selectedFiles.length}… ${compressionProgress}%` : uploadStage === 'reading' ? `Se pregătește fișierul ${Math.min(uploadProgress + 1, selectedFiles.length)} din ${selectedFiles.length}…` : `Se încarcă fișierul ${Math.min(uploadProgress + 1, selectedFiles.length)} din ${selectedFiles.length}…`}</span>
+                <progress className="upload-progress" value={uploadStage === 'uploading' ? uploadProgress : uploadStage === 'reading' ? 100 : compressionProgress} max={uploadStage === 'uploading' ? selectedFiles.length : 100}/>
               </div>}
               {user.role === 'SUPER_ADMIN' && <>
                 <label><span>Partajare</span><select value={shareMode} disabled={uploading} onChange={(event) => setShareMode(event.target.value as 'none' | 'sector' | 'users')}><option value="none">Privat</option><option value="sector">Sector întreg</option><option value="users">Utilizatori specifici</option></select></label>
                 {shareMode === 'sector' && <label><span>Sectoarele</span><div className="sector-checks">{['Sector 1','Sector 2','Sector 3','Sector 4'].map((sector) => <label key={sector}><input type="checkbox" checked={sharedWith.includes(sector)} onChange={(event) => setSharedWith((current) => event.target.checked ? [...current, sector] : current.filter((item) => item !== sector))}/>{sector}</label>)}</div></label>}
                 {shareMode === 'users' && <label><span>Utilizatorii</span><div className="sector-checks">{availableUsers.map((managedUser) => <label key={managedUser.name}><input type="checkbox" checked={sharedUsers.includes(managedUser.name)} onChange={(event) => setSharedUsers((current) => event.target.checked ? [...current, managedUser.name] : current.filter((item) => item !== managedUser.name))}/>{managedUser.name}</label>)}</div></label>}
               </>}
-              <div className="modal-actions"><button type="button" className="secondary-button" disabled={uploading} onClick={() => setUploadOpen(false)}>Anulează</button><button type="submit" className="primary-button" disabled={uploading || selectedFiles.length === 0}>{uploading ? <><LoadingSpinner/>Se încarcă…</> : 'Încarcă'}</button></div>
+              <div className="modal-actions"><button type="button" className="secondary-button" disabled={uploading} onClick={() => setUploadOpen(false)}>Anulează</button><button type="submit" className="primary-button" disabled={uploading || selectedFiles.length === 0 || !selectedFolderId}>{uploading ? <><LoadingSpinner/>Se procesează…</> : 'Încarcă'}</button></div>
             </form>
           </section>
         </div>
       )}
       {folderOpen && (
-        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setFolderOpen(false) }}>
+        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (!folderSaving && event.target === event.currentTarget) setFolderOpen(false) }}>
           <section className="modal-card" role="dialog" aria-modal="true" aria-labelledby="folder-modal-title">
-            <div className="modal-heading"><div><span className="eyebrow">DOSAR NOU</span><h2 id="folder-modal-title">Creează dosar</h2></div><button className="icon-button" onClick={() => setFolderOpen(false)}><X size={18}/></button></div>
+            <div className="modal-heading"><div><span className="eyebrow">DOSAR PERSONAL NOU</span><h2 id="folder-modal-title">Creează dosar</h2></div><button className="icon-button" disabled={folderSaving} onClick={() => setFolderOpen(false)}><X size={18}/></button></div>
             <form className="record-form" onSubmit={submitFolder}>
-              <label><span>Nume dosar</span><input value={folderName} onChange={(event) => setFolderName(event.target.value)} required/></label>
-              <div className="modal-actions"><button type="button" className="secondary-button" onClick={() => setFolderOpen(false)}>Anulează</button><button type="submit" className="primary-button">Creează</button></div>
+              <label><span>Nume dosar</span><input value={folderName} maxLength={120} disabled={folderSaving} onChange={(event) => setFolderName(event.target.value)} required/></label>
+              <div className="modal-actions"><button type="button" className="secondary-button" disabled={folderSaving} onClick={() => setFolderOpen(false)}>Anulează</button><button type="submit" className="primary-button" disabled={folderSaving}>{folderSaving ? <><LoadingSpinner/>Se creează…</> : 'Creează'}</button></div>
             </form>
           </section>
         </div>

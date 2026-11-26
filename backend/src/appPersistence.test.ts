@@ -29,3 +29,55 @@ test('application persistence restores records and keeps data URLs in file stora
   assert.equal(await second.load(), true)
   assert.deepEqual(restored, firstValues)
 })
+
+test('deleting persisted records removes their Drive assets before deleting folder metadata', async () => {
+  const provider = new MemoryStorageProvider()
+  const driveFolderId = await provider.files.createFolder('Personal', 'USR-1')
+  let files = [{
+    id: 'file-1',
+    name: 'image.png',
+    ownerId: 'USR-1',
+    driveFolderId,
+    content: 'data:image/png;base64,aGVsbG8=',
+  }]
+  let folders = [{
+    id: 'folder-1',
+    name: 'Personal',
+    ownerId: 'USR-1',
+    driveFolderId,
+  }]
+  let folderCleanupObserved = false
+  let storedAssetId = ''
+  const persistence = new AppPersistence([
+    {
+      name: 'files',
+      read: () => structuredClone(files),
+      replace: (values) => { files = structuredClone(values) as typeof files },
+    },
+    {
+      name: 'folders',
+      read: () => structuredClone(folders),
+      replace: (values) => { folders = structuredClone(values) as typeof folders },
+      onDelete: async () => {
+        assert.ok(storedAssetId)
+        await assert.rejects(provider.files.download(storedAssetId), /was not found/)
+        folderCleanupObserved = true
+        await provider.files.removeFolder(driveFolderId)
+      },
+    },
+  ], (name) => provider.repository(name), provider.files)
+
+  assert.equal(await persistence.load(), false)
+  await persistence.flush()
+  const stored = await provider.repository<{ id: string; content: { $drive: string } }>('files').getById('file-1')
+  assert.ok(stored)
+  storedAssetId = stored.content.$drive
+  files = []
+  folders = []
+  await persistence.flush()
+
+  await assert.rejects(provider.files.download(stored.content.$drive), /was not found/)
+  assert.equal(folderCleanupObserved, true)
+  assert.equal(await provider.repository('files').getById('file-1'), null)
+  assert.equal(await provider.repository('folders').getById('folder-1'), null)
+})

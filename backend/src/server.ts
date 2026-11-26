@@ -2,7 +2,7 @@ import express, { type NextFunction } from 'express'
 import cors from 'cors'
 import dotenv from 'dotenv'
 import bcrypt from 'bcryptjs'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { errorHandler, requireSessionAuth, type AuthRequest } from './middleware.js'
 import { issueCreateSchema, issueUpdateSchema } from './issueValidation.js'
@@ -13,6 +13,7 @@ import { noteImageDataSchema } from './noteImageValidation.js'
 import { websiteUrlSchema } from './vaultValidation.js'
 import { AppPersistence, type StateCollection } from './appPersistence.js'
 import { createStorageProviderFromEnvironment } from './storageProvider.js'
+import type { GoogleDriveStorage } from './googleDriveRepository.js'
 import { recordCreateValidationError, recordInputSchema, type RecordType } from './recordValidation.js'
 import type { AuthenticatedUser } from './types.js'
 
@@ -20,6 +21,7 @@ dotenv.config()
 
 const app = express()
 let statePersistence: AppPersistence | null = null
+let driveStorage: GoogleDriveStorage | null = null
 let persistenceQueue: Promise<void> = Promise.resolve()
 app.set('trust proxy', process.env.TRUST_PROXY === 'true')
 app.use(cors({
@@ -1047,7 +1049,10 @@ interface ManagedFile {
   name: string
   type: string
   size: number
+  folderId: string
   folder: string
+  ownerId: string
+  driveFolderId?: string
   sector: string
   owner: string
   sharedWith: string[]
@@ -1060,7 +1065,16 @@ interface ManagedFile {
   createdAt: string
 }
 
-const managedFolders = ['Dosare 2026', 'Rapoarte', 'Instruire', 'Șabloane', 'Arhivă']
+interface ManagedFolder {
+  id: string
+  name: string
+  ownerId: string
+  owner: string
+  driveFolderId?: string
+  createdAt: string
+}
+
+const managedFolders: ManagedFolder[] = []
 const managedFiles: ManagedFile[] = []
 let nextManagedFileId = 1
 
@@ -1068,7 +1082,7 @@ const managedFileInputSchema = z.object({
   name: z.string().trim().min(1).max(255),
   type: z.string().max(255).optional(),
   size: z.number().int().min(0).max(100_000_000),
-  folder: z.string().trim().min(1).max(120),
+  folderId: z.string().trim().min(1).max(100),
   sector: z.string().trim().max(100).optional(),
   sharedWith: z.array(z.enum(['Sector 1', 'Sector 2', 'Sector 3', 'Sector 4'])).max(4).optional(),
   sharedUsers: z.array(z.string().trim().min(1).max(120)).max(100).optional(),
@@ -1079,7 +1093,7 @@ const managedFileInputSchema = z.object({
 function canAccessFile(req: AuthRequest, file: ManagedFile): boolean {
   if (!req.user) return false
   if (req.user.role === 'SUPER_ADMIN') return true
-  if (file.owner === req.user.name) return true
+  if (file.ownerId === req.user.id) return true
   if (req.user.role === 'SECTOR_CHIEF') {
     const sector = req.user.sectorId?.replace('sector-', 'Sector ') || ''
     if (file.shareMode === 'sector') return file.sharedWith.includes(sector)
@@ -1091,30 +1105,86 @@ function canAccessFile(req: AuthRequest, file: ManagedFile): boolean {
     (file.shareMode === 'users' && file.sharedUsers.includes(req.user.name))
 }
 
+function publicManagedFolder(folder: ManagedFolder) {
+  return {
+    id: folder.id,
+    name: folder.name,
+    ownerId: folder.ownerId,
+    owner: folder.owner,
+    createdAt: folder.createdAt,
+  }
+}
+
+function publicManagedFile(file: ManagedFile) {
+  const result = { ...file }
+  delete result.driveFolderId
+  return result
+}
+
 app.get('/api/files/folders', requireAuth, (req: AuthRequest, res) => {
   if (!req.user || !can(req.user, 'files', 'read')) {
     res.status(403).json({ error: 'Nu aveți permisiunea de vizualizare a documentelor' })
     return
   }
-  res.json(managedFolders)
+  res.json(managedFolders
+    .filter((folder) => req.user?.role === 'SUPER_ADMIN' || folder.ownerId === req.user?.id)
+    .map(publicManagedFolder))
 })
 
-app.post('/api/files/folders', requireAuth, (req: AuthRequest, res) => {
-  if (!req.user || req.user.role !== 'SUPER_ADMIN') {
-    res.status(403).json({ error: 'Doar administratorul poate crea dosare globale' })
+app.post('/api/files/folders', requireAuth, async (req: AuthRequest, res) => {
+  if (!req.user || !can(req.user, 'files', 'create')) {
+    res.status(403).json({ error: 'Nu aveți permisiunea de a crea dosare' })
     return
   }
-  const name = String(req.body?.name || '').trim()
-  if (!name) {
+  const user = req.user
+  const parsed = z.object({ name: z.string().trim().min(1).max(120) }).safeParse(req.body)
+  if (!parsed.success) {
     res.status(400).json({ error: 'Numele dosarului este obligatoriu' })
     return
   }
-  if (managedFolders.some((folder) => folder.toLowerCase() === name.toLowerCase())) {
-    res.status(409).json({ error: 'Există deja un dosar cu acest nume' })
+  const name = parsed.data.name
+  if (managedFolders.some((folder) => folder.ownerId === user.id && folder.name.toLowerCase() === name.toLowerCase())) {
+    res.status(409).json({ error: 'Aveți deja un dosar cu acest nume' })
     return
   }
-  managedFolders.push(name)
-  res.status(201).json({ name })
+  if (!driveStorage) {
+    res.status(503).json({ error: 'Stocarea Google Drive nu este disponibilă' })
+    return
+  }
+  const folder: ManagedFolder = {
+    id: `FOLDER-${randomUUID()}`,
+    name,
+    ownerId: user.id,
+    owner: user.name,
+    driveFolderId: await driveStorage.createFolder(name, user.id),
+    createdAt: new Date().toISOString(),
+  }
+  managedFolders.push(folder)
+  addAudit(req, 'Creare', 'Documente', `Dosarul ${folder.name} a fost creat`)
+  res.status(201).json(publicManagedFolder(folder))
+})
+
+app.delete('/api/files/folders/:id', requireAuth, async (req: AuthRequest, res) => {
+  const index = managedFolders.findIndex((folder) => folder.id === req.params.id)
+  if (index < 0) {
+    res.status(404).json({ error: 'Dosarul nu a fost găsit' })
+    return
+  }
+  const folder = managedFolders[index]
+  if (!req.user || !can(req.user, 'files', 'delete') || (folder.ownerId !== req.user.id && req.user.role !== 'SUPER_ADMIN')) {
+    res.status(403).json({ error: 'Puteți șterge doar dosarele proprii' })
+    return
+  }
+  const filesInFolder = managedFiles.filter((file) => file.folderId === folder.id)
+  for (let fileIndex = managedFiles.length - 1; fileIndex >= 0; fileIndex -= 1) {
+    if (managedFiles[fileIndex].folderId === folder.id) managedFiles.splice(fileIndex, 1)
+  }
+  managedFolders.splice(index, 1)
+  if (!statePersistence && folder.driveFolderId && driveStorage) {
+    await driveStorage.removeFolder(folder.driveFolderId)
+  }
+  addAudit(req, 'Ștergere', 'Documente', `Dosarul ${folder.name} și ${filesInFolder.length} fișiere au fost șterse definitiv`)
+  res.json({ id: folder.id, deletedFiles: filesInFolder.length })
 })
 
 app.get('/api/files', requireAuth, (req: AuthRequest, res) => {
@@ -1122,14 +1192,15 @@ app.get('/api/files', requireAuth, (req: AuthRequest, res) => {
     res.status(403).json({ error: 'Nu aveți permisiunea de vizualizare a documentelor' })
     return
   }
-  res.json(managedFiles.filter((file) => canAccessFile(req, file)))
+  res.json(managedFiles.filter((file) => canAccessFile(req, file)).map(publicManagedFile))
 })
 
-app.post('/api/files', requireAuth, (req: AuthRequest, res) => {
+app.post('/api/files', requireAuth, async (req: AuthRequest, res) => {
   if (!req.user || !can(req.user, 'files', 'create')) {
     res.status(403).json({ error: 'Nu aveți permisiunea de încărcare a documentelor' })
     return
   }
+  const user = req.user
   const parsed = managedFileInputSchema.safeParse(req.body)
   if (!parsed.success) {
     res.status(400).json({ error: 'Datele fișierului nu sunt valide' })
@@ -1151,11 +1222,16 @@ app.post('/api/files', requireAuth, (req: AuthRequest, res) => {
     res.status(400).json({ error: 'Dimensiunea fișierului nu corespunde sau depășește limita de 100 MB' })
     return
   }
-  if (!managedFolders.includes(body.folder)) {
-    res.status(400).json({ error: 'Dosarul selectat nu există' })
+  const folder = managedFolders.find((item) => item.id === body.folderId && item.ownerId === user.id)
+  if (!folder) {
+    res.status(400).json({ error: 'Selectați unul dintre dosarele proprii' })
     return
   }
-  const isAdmin = req.user.role === 'SUPER_ADMIN'
+  if (!driveStorage) {
+    res.status(503).json({ error: 'Stocarea Google Drive nu este disponibilă' })
+    return
+  }
+  const isAdmin = user.role === 'SUPER_ADMIN'
   if (!isAdmin && (body.shareMode && body.shareMode !== 'none' || body.sharedWith?.length || body.sharedUsers?.length)) {
     res.status(403).json({ error: 'Doar administratorul poate partaja documente' })
     return
@@ -1165,17 +1241,21 @@ app.post('/api/files', requireAuth, (req: AuthRequest, res) => {
     res.status(400).json({ error: 'Lista utilizatorilor pentru partajare nu este validă' })
     return
   }
-  const sector = req.user.role === 'SUPER_ADMIN'
+  const sector = user.role === 'SUPER_ADMIN'
     ? body.sector?.trim() || 'Sector 1'
     : assignedSector(req)
+  if (!folder.driveFolderId) folder.driveFolderId = await driveStorage.createFolder(folder.name, folder.ownerId)
   const file: ManagedFile = {
     id: `FILE-${String(nextManagedFileId++).padStart(4, '0')}`,
     name: body.name.trim(),
     type: dataUrlMatch[1],
     size: actualSize,
-    folder: body.folder,
+    folderId: folder.id,
+    folder: folder.name,
+    ownerId: user.id,
+    driveFolderId: folder.driveFolderId,
     sector,
-    owner: req.user.name,
+    owner: user.name,
     sharedWith: isAdmin ? body.sharedWith || [] : [],
     sharedUsers,
     shareMode: isAdmin ? body.shareMode || 'none' : 'none',
@@ -1185,7 +1265,7 @@ app.post('/api/files', requireAuth, (req: AuthRequest, res) => {
   }
   managedFiles.unshift(file)
   addAudit(req, 'Creare', 'Documente', `Fișierul ${file.name} a fost încărcat`)
-  res.status(201).json(file)
+  res.status(201).json(publicManagedFile(file))
 })
 
 app.put('/api/files/:id/trash', requireAuth, (req: AuthRequest, res) => {
@@ -1194,7 +1274,7 @@ app.put('/api/files/:id/trash', requireAuth, (req: AuthRequest, res) => {
     res.status(404).json({ error: 'Fișierul nu a fost găsit' })
     return
   }
-  if (!req.user || !can(req.user, 'files', 'delete') || (!canAccessFile(req, file) && req.user.role !== 'SUPER_ADMIN') || (req.user.role === 'USER' && file.owner !== req.user.name)) {
+  if (!req.user || !can(req.user, 'files', 'delete') || (req.user.role !== 'SUPER_ADMIN' && file.ownerId !== req.user.id)) {
     res.status(403).json({ error: 'Nu aveți permisiunea de ștergere' })
     return
   }
@@ -1211,7 +1291,7 @@ app.put('/api/files/:id/restore', requireAuth, (req: AuthRequest, res) => {
     res.status(404).json({ error: 'Fișierul nu a fost găsit' })
     return
   }
-  if (!req.user || (!file.deleted) || (req.user.role !== 'SUPER_ADMIN' && file.owner !== req.user.name)) {
+  if (!req.user || (!file.deleted) || (req.user.role !== 'SUPER_ADMIN' && file.ownerId !== req.user.id)) {
     res.status(403).json({ error: 'Doar proprietarul sau administratorul poate restaura un fișier din coș' })
     return
   }
@@ -1229,8 +1309,12 @@ app.delete('/api/files/:id', requireAuth, (req: AuthRequest, res) => {
     return
   }
   const file = managedFiles[index]
-  if (!req.user || !file.deleted || req.user.role !== 'SUPER_ADMIN') {
-    res.status(403).json({ error: 'Doar administratorul poate șterge definitiv un fișier din coș' })
+  if (
+    !req.user ||
+    !can(req.user, 'files', 'delete') ||
+    (req.user.role !== 'SUPER_ADMIN' && file.ownerId !== req.user.id)
+  ) {
+    res.status(403).json({ error: 'Puteți șterge doar fișierele proprii' })
     return
   }
   const [deleted] = managedFiles.splice(index, 1)
@@ -1390,11 +1474,47 @@ function defineStateCollection<T extends { id: string }>(
   name: string,
   read: () => T[],
   replace: (values: T[]) => void,
+  onDelete?: (value: T) => Promise<void>,
 ): StateCollection {
   return {
     name,
     read: () => structuredClone(read()) as unknown as Array<Record<string, unknown> & { id: string }>,
     replace: (values) => replace(structuredClone(values) as unknown as T[]),
+    ...(onDelete ? {
+      onDelete: (value) => onDelete(structuredClone(value) as unknown as T),
+    } : {}),
+  }
+}
+
+function replaceManagedFolders(values: ManagedFolder[]) {
+  const validFolders = values.filter((folder) =>
+    typeof folder.id === 'string' &&
+    typeof folder.name === 'string' &&
+    typeof folder.ownerId === 'string' &&
+    typeof folder.owner === 'string'
+  )
+  managedFolders.splice(0, managedFolders.length, ...validFolders)
+
+  for (const file of managedFiles) {
+    if (file.folderId && managedFolders.some((folder) => folder.id === file.folderId)) continue
+    const ownerId = file.ownerId ||
+      managedUsers.find((user) => user.name === file.owner)?.id ||
+      `LEGACY-${createHash('sha256').update(file.owner || 'unknown').digest('hex').slice(0, 24)}`
+    const folderId = `LEGACY-${createHash('sha256').update(ownerId).digest('hex').slice(0, 24)}`
+    let folder = managedFolders.find((candidate) => candidate.id === folderId)
+    if (!folder) {
+      folder = {
+        id: folderId,
+        name: 'Fișiere existente',
+        ownerId,
+        owner: file.owner || 'Utilizator necunoscut',
+        createdAt: file.createdAt || new Date().toISOString(),
+      }
+      managedFolders.push(folder)
+    }
+    file.ownerId = ownerId
+    file.folderId = folder.id
+    file.folder = folder.name
   }
 }
 
@@ -1402,8 +1522,10 @@ if (process.env.NODE_ENV === 'production' && process.env.STORAGE_PROVIDER !== 'g
   throw new Error('Production requires STORAGE_PROVIDER=google; in-memory storage is not durable')
 }
 
+const provider = createStorageProviderFromEnvironment()
+driveStorage = provider.files
+
 if (process.env.STORAGE_PROVIDER === 'google') {
-  const provider = createStorageProviderFromEnvironment()
   const collections: StateCollection[] = [
     defineStateCollection('records', () => records, (values) => records.splice(0, records.length, ...values)),
     defineStateCollection('audit', () => auditEntries, (values) => auditEntries.splice(0, auditEntries.length, ...values)),
@@ -1421,7 +1543,14 @@ if (process.env.STORAGE_PROVIDER === 'google') {
       presenceLastSeen.clear()
       values.forEach((value) => presenceLastSeen.set(value.id, value.lastSeen))
     }),
-    defineStateCollection('folders', () => managedFolders.map((name) => ({ id: name, name })), (values) => managedFolders.splice(0, managedFolders.length, ...values.map((value) => value.name))),
+    defineStateCollection(
+      'folders',
+      () => managedFolders,
+      (values) => replaceManagedFolders(values),
+      async (folder) => {
+        if (folder.driveFolderId) await provider.files.removeFolder(folder.driveFolderId)
+      },
+    ),
     defineStateCollection('settings', () => [{ id: 'settings', ...appSettings, sectors: configuredSectors, permissions: getPermissionMatrix() }], (values) => {
       const settings = values[0]
       if (!settings) return
@@ -1446,7 +1575,15 @@ if (process.env.STORAGE_PROVIDER === 'google') {
   ]
   statePersistence = new AppPersistence(collections, (name) => provider.repository(name), provider.files)
   const initialized = await statePersistence.load()
-  if (!initialized) await statePersistence.flush()
+  if (initialized) {
+    for (const folder of managedFolders) {
+      if (!folder.driveFolderId) folder.driveFolderId = await provider.files.createFolder(folder.name, folder.ownerId)
+      for (const file of managedFiles) {
+        if (file.folderId === folder.id) file.driveFolderId = folder.driveFolderId
+      }
+    }
+  }
+  await statePersistence.flush()
 }
 
 app.use(errorHandler)

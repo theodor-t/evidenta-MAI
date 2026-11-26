@@ -3,6 +3,7 @@ import { googleApiError, type GoogleApiClient } from './googleApi.js'
 export interface StoredFile {
   id: string
   storageId?: string
+  parentFolderId?: string
   name: string
   ownerId: string
   sectorId: string
@@ -15,6 +16,9 @@ export interface GoogleDriveStorage {
   replace(fileId: string, file: StoredFile, content: Uint8Array): Promise<StoredFile>
   download(fileId: string): Promise<Uint8Array>
   remove(fileId: string): Promise<boolean>
+  createFolder(name: string, ownerId: string): Promise<string>
+  removeFolder(folderId: string): Promise<boolean>
+  move(fileId: string, parentFolderId?: string): Promise<void>
 }
 
 export const MAX_STORED_FILE_SIZE = 100 * 1024 * 1024
@@ -49,7 +53,7 @@ export class GoogleDriveRepository implements GoogleDriveStorage {
         body: JSON.stringify({
           name: file.name,
           mimeType: file.mimeType,
-          parents: [await this.getFolderId()],
+          parents: [file.parentFolderId || await this.getFolderId()],
           appProperties: { applicationFileId: file.id, ownerId: file.ownerId, sectorId: file.sectorId },
         }),
       },
@@ -116,6 +120,75 @@ export class GoogleDriveRepository implements GoogleDriveStorage {
     if (response.status === 404) return false
     if (!response.ok) throw await googleApiError(response, 'Google Drive file deletion')
     return true
+  }
+
+  async createFolder(name: string, ownerId: string): Promise<string> {
+    if (!name.trim() || !ownerId.trim()) throw new Error('Folder name and owner ID are required')
+    const parentId = await this.getFolderId()
+    const escapedName = name.trim().replace(/\\/g, '\\\\').replace(/'/g, "\\'")
+    const query = new URLSearchParams({
+      q: `name='${escapedName}' and appProperties has { key='evidentaMaiFolderOwnerId' and value='${ownerId}' } and mimeType='application/vnd.google-apps.folder' and '${parentId}' in parents and trashed=false`,
+      fields: 'files(id)',
+      spaces: 'drive',
+      pageSize: '10',
+    })
+    const listResponse = await this.client.request(`https://www.googleapis.com/drive/v3/files?${query}`)
+    if (!listResponse.ok) throw await googleApiError(listResponse, 'Google Drive folder lookup')
+    const listed = await listResponse.json() as { files?: Array<{ id?: string }> }
+    const existingId = listed.files?.find((folder) => typeof folder.id === 'string')?.id
+    if (existingId) return existingId
+
+    const response = await this.client.request(
+      'https://www.googleapis.com/drive/v3/files?fields=id&supportsAllDrives=true',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json; charset=UTF-8' },
+        body: JSON.stringify({
+          name: name.trim(),
+          mimeType: 'application/vnd.google-apps.folder',
+          parents: [parentId],
+          appProperties: { evidentaMaiFolderOwnerId: ownerId },
+        }),
+      },
+    )
+    if (!response.ok) throw await googleApiError(response, 'Google Drive folder creation')
+    const created = await response.json() as { id?: string }
+    if (!created.id) throw new Error('Google Drive folder creation response did not contain a folder ID')
+    return created.id
+  }
+
+  async removeFolder(folderId: string): Promise<boolean> {
+    if (!folderId.trim()) throw new Error('Google Drive folder ID is required')
+    return this.remove(folderId)
+  }
+
+  async move(fileId: string, parentFolderId?: string): Promise<void> {
+    if (!fileId.trim()) throw new Error('Google Drive file ID is required')
+    const targetParentId = parentFolderId?.trim() || await this.getFolderId()
+    const metadataResponse = await this.client.request(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=parents&supportsAllDrives=true`,
+    )
+    if (!metadataResponse.ok) throw await googleApiError(metadataResponse, 'Google Drive file lookup')
+    const metadata = await metadataResponse.json() as { parents?: string[] }
+    const currentParents = metadata.parents || []
+    const parentsToRemove = currentParents.filter((parentId) => parentId !== targetParentId)
+    if (currentParents.length === 1 && currentParents[0] === targetParentId) return
+
+    const query = new URLSearchParams({
+      addParents: targetParentId,
+      fields: 'id,parents',
+      supportsAllDrives: 'true',
+    })
+    if (parentsToRemove.length > 0) query.set('removeParents', parentsToRemove.join(','))
+    const response = await this.client.request(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?${query}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json; charset=UTF-8' },
+        body: '{}',
+      },
+    )
+    if (!response.ok) throw await googleApiError(response, 'Google Drive file move')
   }
 
   private async getFolderId(): Promise<string> {

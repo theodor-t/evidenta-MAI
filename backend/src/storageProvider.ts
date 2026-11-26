@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { GoogleOAuthRefreshTokenClient, GoogleServiceAccountClient, type GoogleApiClient } from './googleApi.js'
 import { GoogleDriveRepository, MAX_STORED_FILE_SIZE, type GoogleDriveStorage, type StoredFile } from './googleDriveRepository.js'
 import { GoogleSheetsRepository } from './googleSheetsRepository.js'
@@ -10,6 +11,7 @@ export interface StorageProvider {
 
 export class MemoryFileStorage implements GoogleDriveStorage {
   private readonly values = new Map<string, Uint8Array>()
+  private readonly folders = new Set<string>()
 
   async upload(file: StoredFile, content: Uint8Array): Promise<StoredFile> {
     if (file.size > MAX_STORED_FILE_SIZE) throw new Error('File exceeds the 100 MB size limit')
@@ -35,6 +37,22 @@ export class MemoryFileStorage implements GoogleDriveStorage {
 
   async remove(fileId: string): Promise<boolean> {
     return this.values.delete(fileId)
+  }
+
+  async createFolder(name: string, ownerId: string): Promise<string> {
+    if (!name.trim() || !ownerId.trim()) throw new Error('Folder name and owner ID are required')
+    const folderId = `memory-folder-${randomUUID()}`
+    this.folders.add(folderId)
+    return folderId
+  }
+
+  async removeFolder(folderId: string): Promise<boolean> {
+    return this.folders.delete(folderId)
+  }
+
+  async move(fileId: string, parentFolderId?: string): Promise<void> {
+    if (!this.values.has(fileId)) throw new Error(`Stored file ${fileId} was not found`)
+    if (parentFolderId && !this.folders.has(parentFolderId)) throw new Error(`Stored folder ${parentFolderId} was not found`)
   }
 }
 
