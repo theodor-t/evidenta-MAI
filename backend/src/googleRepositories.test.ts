@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { generateKeyPairSync } from 'node:crypto'
 import { test } from 'node:test'
-import { GoogleServiceAccountClient, type GoogleApiClient } from './googleApi.js'
+import { GoogleOAuthRefreshTokenClient, GoogleServiceAccountClient, type GoogleApiClient } from './googleApi.js'
 import { GoogleDriveRepository, MAX_STORED_FILE_SIZE } from './googleDriveRepository.js'
 import { GoogleSheetsRepository } from './googleSheetsRepository.js'
 import { createStorageProviderFromEnvironment } from './storageProvider.js'
@@ -137,6 +137,42 @@ test('Google Drive repository rejects files over the configured size limit', asy
   )
 })
 
+test('Google Drive repository creates an app-owned folder before upload', async () => {
+  let folderCreated = false
+  let uploadParents: string[] = []
+  const client: GoogleApiClient = {
+    request: async (input, init = {}) => {
+      const url = String(input)
+      if (url.includes('/drive/v3/files?') && init.method !== 'POST') {
+        return jsonResponse({ files: [] })
+      }
+      if (url.includes('/drive/v3/files?fields=id') && init.method === 'POST') {
+        folderCreated = true
+        return jsonResponse({ id: 'app-folder-1' })
+      }
+      if (url.includes('/upload/drive/v3/files?')) {
+        uploadParents = (JSON.parse(String(init.body)) as { parents: string[] }).parents
+        return new Response(null, { status: 200, headers: { Location: 'https://upload.test/session' } })
+      }
+      if (url === 'https://upload.test/session') return jsonResponse({ id: 'drive-file-1' })
+      throw new Error(`Unexpected request: ${url}`)
+    },
+  }
+  const storage = new GoogleDriveRepository(undefined, client, true)
+  const content = new Uint8Array([1, 2, 3])
+  await storage.upload({
+    id: 'FILE-1',
+    name: 'document.pdf',
+    ownerId: 'USR-1',
+    sectorId: 'sector-1',
+    mimeType: 'application/pdf',
+    size: content.byteLength,
+  }, content)
+
+  assert.equal(folderCreated, true)
+  assert.deepEqual(uploadParents, ['app-folder-1'])
+})
+
 test('service-account client caches access tokens and applies authorization', async () => {
   const { privateKey } = generateKeyPairSync('rsa', {
     modulusLength: 2048,
@@ -162,6 +198,68 @@ test('service-account client caches access tokens and applies authorization', as
   assert.equal(await (await client.request('https://api.test/one')).text(), 'ok')
   assert.equal(await (await client.request('https://api.test/two')).text(), 'ok')
   assert.equal(tokenRequests, 1)
+})
+
+test('Google OAuth refresh-token client caches access tokens and applies authorization', async () => {
+  let tokenRequests = 0
+  const fetcher: typeof fetch = async (input, init = {}) => {
+    if (String(input) === 'https://oauth.test/token') {
+      tokenRequests += 1
+      assert.equal(init.method, 'POST')
+      const body = new URLSearchParams(String(init.body))
+      assert.equal(body.get('client_id'), 'client-id')
+      assert.equal(body.get('client_secret'), 'client-secret')
+      assert.equal(body.get('refresh_token'), 'refresh-token')
+      assert.equal(body.get('grant_type'), 'refresh_token')
+      return jsonResponse({ access_token: 'oauth-test-token', expires_in: 3600 })
+    }
+    assert.equal(new Headers(init.headers).get('Authorization'), 'Bearer oauth-test-token')
+    return new Response('ok')
+  }
+  const client = new GoogleOAuthRefreshTokenClient({
+    clientId: 'client-id',
+    clientSecret: 'client-secret',
+    refreshToken: 'refresh-token',
+    tokenUri: 'https://oauth.test/token',
+  }, fetcher)
+
+  const responses = await Promise.all([
+    client.request('https://api.test/one'),
+    client.request('https://api.test/two'),
+  ])
+  assert.deepEqual(await Promise.all(responses.map((response) => response.text())), ['ok', 'ok'])
+  assert.equal(await (await client.request('https://api.test/three')).text(), 'ok')
+  assert.equal(tokenRequests, 1)
+})
+
+test('Google storage provider allows OAuth Drive without a configured folder ID', () => {
+  const { privateKey } = generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+  })
+  const provider = createStorageProviderFromEnvironment({
+    STORAGE_PROVIDER: 'google',
+    GOOGLE_SHEETS_SPREADSHEET_ID: 'spreadsheet-id',
+    GOOGLE_SERVICE_ACCOUNT_EMAIL: 'service@example.invalid',
+    GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY: privateKey,
+    GOOGLE_DRIVE_AUTH: 'oauth',
+    GOOGLE_OAUTH_CLIENT_ID: 'client-id',
+    GOOGLE_OAUTH_CLIENT_SECRET: 'client-secret',
+    GOOGLE_OAUTH_REFRESH_TOKEN: 'refresh-token',
+  })
+
+  assert.ok(provider.files)
+})
+
+test('service-account client reports malformed private keys without exposing their value', () => {
+  assert.throws(
+    () => new GoogleServiceAccountClient({
+      clientEmail: 'test@example.invalid',
+      privateKey: '"not-a-private-key"',
+    }),
+    /GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY must be the valid private_key PEM value/,
+  )
 })
 
 test('memory storage provider keeps isolated repository copies and file bytes', async () => {

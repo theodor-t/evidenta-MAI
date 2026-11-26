@@ -1,4 +1,4 @@
-import { GoogleServiceAccountClient } from './googleApi.js'
+import { GoogleOAuthRefreshTokenClient, GoogleServiceAccountClient, type GoogleApiClient } from './googleApi.js'
 import { GoogleDriveRepository, MAX_STORED_FILE_SIZE, type GoogleDriveStorage, type StoredFile } from './googleDriveRepository.js'
 import { GoogleSheetsRepository } from './googleSheetsRepository.js'
 import { MemoryRepository, type Repository } from './storage.js'
@@ -60,9 +60,11 @@ export class GoogleStorageProvider implements StorageProvider {
     private readonly spreadsheetId: string,
     private readonly sheetName: string,
     private readonly client: GoogleServiceAccountClient,
-    driveFolderId: string,
+    driveFolderId: string | undefined,
+    driveClient: GoogleApiClient = client,
+    createDriveFolderIfMissing = false,
   ) {
-    this.files = new GoogleDriveRepository(driveFolderId, client)
+    this.files = new GoogleDriveRepository(driveFolderId, driveClient, createDriveFolderIfMissing)
   }
 
   repository<T extends { id: string }>(collection: string): Repository<T> {
@@ -83,15 +85,39 @@ export function createStorageProviderFromEnvironment(
     return value
   }
 
+  const driveAuth = env.GOOGLE_DRIVE_AUTH?.trim() || 'service_account'
+  if (driveAuth !== 'oauth' && driveAuth !== 'service_account') {
+    throw new Error(`Unsupported GOOGLE_DRIVE_AUTH: ${driveAuth}`)
+  }
+
   const client = new GoogleServiceAccountClient({
     clientEmail: required('GOOGLE_SERVICE_ACCOUNT_EMAIL'),
     privateKey: required('GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY'),
+    scopes: driveAuth === 'oauth'
+      ? ['https://www.googleapis.com/auth/spreadsheets']
+      : ['https://www.googleapis.com/auth/spreadsheets', 'https://www.googleapis.com/auth/drive'],
   })
+
+  let driveClient: GoogleApiClient = client
+  let driveFolderId: string | undefined
+  let createDriveFolderIfMissing = false
+  if (driveAuth === 'oauth') {
+    driveClient = new GoogleOAuthRefreshTokenClient({
+      clientId: required('GOOGLE_OAUTH_CLIENT_ID'),
+      clientSecret: required('GOOGLE_OAUTH_CLIENT_SECRET'),
+      refreshToken: required('GOOGLE_OAUTH_REFRESH_TOKEN'),
+    })
+    createDriveFolderIfMissing = true
+  } else if (driveAuth === 'service_account') {
+    driveFolderId = required('GOOGLE_DRIVE_FOLDER_ID')
+  }
 
   return new GoogleStorageProvider(
     required('GOOGLE_SHEETS_SPREADSHEET_ID'),
     env.GOOGLE_SHEETS_TAB?.trim() || 'AppData',
     client,
-    required('GOOGLE_DRIVE_FOLDER_ID'),
+    driveFolderId,
+    driveClient,
+    createDriveFolderIfMissing,
   )
 }

@@ -85,7 +85,8 @@ interface AuditEntry {
   ip: string
 }
 
-const auditEntries: AuditEntry[] = process.env.NODE_ENV === 'production' ? [] : [
+const usesGoogleStorage = process.env.STORAGE_PROVIDER === 'google'
+const auditEntries: AuditEntry[] = process.env.NODE_ENV === 'production' || usesGoogleStorage ? [] : [
   { id: 'LOG-001', date: new Date().toISOString(), user: 'Ana Rusu', role: 'SUPER_ADMIN', action: 'Autentificare', module: 'Securitate', details: 'Autentificare reușită', ip: '127.0.0.1' },
   { id: 'LOG-002', date: new Date(Date.now() - 18 * 60 * 1000).toISOString(), user: 'Victor Moraru', role: 'SECTOR_CHIEF', action: 'Creare', module: 'Aduceri silite', details: 'Înregistrare AS-002 adăugată', ip: '127.0.0.1' },
 ]
@@ -215,7 +216,7 @@ interface ModuleRecord {
   deletedBy?: string
 }
 
-const records: ModuleRecord[] = process.env.NODE_ENV === 'production' ? [] : [
+const records: ModuleRecord[] = process.env.NODE_ENV === 'production' || usesGoogleStorage ? [] : [
   { id: 'AS-001', type: 'aduceri', title: 'Popescu Vasile', number: '8824', location: 'Municipiul Chișinău', registrationDate: '2026-08-21', date: '2026-11-24', sector: 'Sector 2', owner: 'Ilie Munteanu', status: 'ACTIV' },
   { id: 'AS-002', type: 'aduceri', title: 'Constantin Marin', number: '8825', location: 'Bălți', registrationDate: '2026-08-21', date: '2026-11-22', sector: 'Sector 1', owner: 'Victor Moraru', status: 'ACTIV' },
   { id: 'PV-001', type: 'procese', title: 'Proces verbal', number: 'DCA-2026-0145', category: 'DCA', documentType: 'ONLINE', date: '2026-11-25', sector: 'Sector 3', owner: 'Ana Rusu', status: 'ACTIV' },
@@ -427,11 +428,11 @@ interface ManagedUserInput extends Partial<ManagedUser> {
 
 const bootstrapAdminLogin = process.env.BOOTSTRAP_ADMIN_LOGIN?.trim()
 const bootstrapAdminPassword = process.env.BOOTSTRAP_ADMIN_PASSWORD
-if (process.env.NODE_ENV === 'production' && (!bootstrapAdminLogin || !bootstrapAdminPassword)) {
+if ((process.env.NODE_ENV === 'production' || usesGoogleStorage) && (!bootstrapAdminLogin || !bootstrapAdminPassword)) {
   throw new Error('Production requires a non-empty BOOTSTRAP_ADMIN_LOGIN and BOOTSTRAP_ADMIN_PASSWORD')
 }
 
-const managedUsers: ManagedUser[] = process.env.NODE_ENV === 'production'
+const managedUsers: ManagedUser[] = process.env.NODE_ENV === 'production' || usesGoogleStorage
   ? [{
       id: 'USR-001',
       name: process.env.BOOTSTRAP_ADMIN_NAME?.trim() || 'Administrator',

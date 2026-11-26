@@ -20,11 +20,14 @@ export interface GoogleDriveStorage {
 export const MAX_STORED_FILE_SIZE = 100 * 1024 * 1024
 
 export class GoogleDriveRepository implements GoogleDriveStorage {
+  private folderIdPromise?: Promise<string>
+
   constructor(
-    private readonly folderId: string,
+    private readonly folderId: string | undefined,
     private readonly client: GoogleApiClient,
+    private readonly createFolderIfMissing = false,
   ) {
-    if (!folderId.trim()) throw new Error('Google Drive folder ID is required')
+    if (!folderId?.trim() && !createFolderIfMissing) throw new Error('Google Drive folder ID is required')
   }
 
   async upload(file: StoredFile, content: Uint8Array): Promise<StoredFile> {
@@ -46,7 +49,7 @@ export class GoogleDriveRepository implements GoogleDriveStorage {
         body: JSON.stringify({
           name: file.name,
           mimeType: file.mimeType,
-          parents: [this.folderId],
+          parents: [await this.getFolderId()],
           appProperties: { applicationFileId: file.id, ownerId: file.ownerId, sectorId: file.sectorId },
         }),
       },
@@ -113,5 +116,49 @@ export class GoogleDriveRepository implements GoogleDriveStorage {
     if (response.status === 404) return false
     if (!response.ok) throw await googleApiError(response, 'Google Drive file deletion')
     return true
+  }
+
+  private async getFolderId(): Promise<string> {
+    if (this.folderId?.trim()) return this.folderId
+    if (!this.createFolderIfMissing) throw new Error('Google Drive folder ID is required')
+    if (!this.folderIdPromise) this.folderIdPromise = this.findOrCreateFolder()
+    try {
+      return await this.folderIdPromise
+    } catch (error) {
+      this.folderIdPromise = undefined
+      throw error
+    }
+  }
+
+  private async findOrCreateFolder(): Promise<string> {
+    const query = new URLSearchParams({
+      q: "appProperties has { key='evidentaMaiStorage' and value='v1' } and mimeType='application/vnd.google-apps.folder' and trashed=false",
+      fields: 'files(id)',
+      spaces: 'drive',
+      pageSize: '10',
+      orderBy: 'createdTime',
+    })
+    const listResponse = await this.client.request(`https://www.googleapis.com/drive/v3/files?${query}`)
+    if (!listResponse.ok) throw await googleApiError(listResponse, 'Google Drive app-folder lookup')
+    const listed = await listResponse.json() as { files?: Array<{ id?: string }> }
+    const existingId = listed.files?.find((folder) => typeof folder.id === 'string')?.id
+    if (existingId) return existingId
+
+    const createResponse = await this.client.request(
+      'https://www.googleapis.com/drive/v3/files?fields=id&supportsAllDrives=true',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json; charset=UTF-8' },
+        body: JSON.stringify({
+          name: 'Evidenta MAI',
+          mimeType: 'application/vnd.google-apps.folder',
+          appProperties: { evidentaMaiStorage: 'v1' },
+        }),
+      },
+    )
+    if (!createResponse.ok) throw await googleApiError(createResponse, 'Google Drive app-folder creation')
+    const created = await createResponse.json() as { id?: string }
+    if (!created.id) throw new Error('Google Drive folder creation response did not contain a folder ID')
+    return created.id
   }
 }

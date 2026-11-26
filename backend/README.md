@@ -9,15 +9,38 @@ data URLs are extracted to Drive; Sheets stores their Drive references.
 Set `STORAGE_PROVIDER=google` in production. The API intentionally refuses to
 start in production with memory storage, because serverless memory is temporary.
 Configure `GOOGLE_SHEETS_SPREADSHEET_ID`, `GOOGLE_SHEETS_TAB`,
-`GOOGLE_DRIVE_FOLDER_ID`, `GOOGLE_SERVICE_ACCOUNT_EMAIL`, and
-`GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY`. Enable Sheets API and Drive API, and share
-the spreadsheet and folder with the service account as an editor.
+`GOOGLE_SERVICE_ACCOUNT_EMAIL`, and `GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY` for
+Sheets. Enable both Sheets API and Drive API, and share the spreadsheet with the
+service account as an editor.
 
-To prepare Google access, create a service account, share the target spreadsheet
-and Drive folder with its email, and set the service-account key only in the
-backend environment. `GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY` accepts either a
-multiline PEM value or a value with escaped `\n` sequences. Never put the key in
-frontend configuration or commit it.
+For Drive, `GOOGLE_DRIVE_AUTH=oauth` supports a personal Google account.
+Configure `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`, and
+`GOOGLE_OAUTH_REFRESH_TOKEN` only in the backend environment. The OAuth scope is
+`drive.file`; the backend creates and uses its own `Evidenta MAI` folder, so no
+existing folder ID is needed. The service-account option remains available with
+`GOOGLE_DRIVE_AUTH=service_account` and `GOOGLE_DRIVE_FOLDER_ID`, but service
+accounts cannot upload to a personal Google Drive because they have no personal
+storage quota.
+
+To obtain OAuth credentials, create a Web application OAuth client in Google
+Cloud and add `https://developers.google.com/oauthplayground` as an authorized
+redirect URI. Configure the OAuth consent screen and publish the app to
+Production; refresh tokens for apps left in Testing can expire after seven
+days. In OAuth Playground settings, enable the option to use your own OAuth
+credentials and enter the client ID and secret. Request the scope
+`https://www.googleapis.com/auth/drive.file`, authorize the Google account that
+will own the files, exchange the code, then copy the returned refresh token to
+`GOOGLE_OAUTH_REFRESH_TOKEN`. Never put OAuth credentials in frontend
+configuration, commit them, or send them in chat. The refresh token is a secret
+that grants the app continuing access to files it creates in Drive.
+
+Use an institution-approved Google account and storage policy for real official
+records; this OAuth option stores files in the personal account that authorized
+the app.
+
+`GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY` accepts either a multiline PEM value or a
+value with escaped `\n` sequences. Never put the key in frontend configuration
+or commit it.
 
 The adapter classes and their development provider are covered by
 `src/googleRepositories.test.ts`.
