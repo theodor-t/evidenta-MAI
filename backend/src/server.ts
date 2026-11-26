@@ -13,6 +13,7 @@ import { noteImageDataSchema } from './noteImageValidation.js'
 import { websiteUrlSchema } from './vaultValidation.js'
 import { AppPersistence, type StateCollection } from './appPersistence.js'
 import { createStorageProviderFromEnvironment } from './storageProvider.js'
+import { recordCreateValidationError, recordInputSchema, type RecordType } from './recordValidation.js'
 import type { AuthenticatedUser } from './types.js'
 
 dotenv.config()
@@ -195,8 +196,6 @@ app.get('/api/sectors/:sectorId/records', requireAuth, (req: AuthRequest, res) =
   res.json({ sectorId, items: [] })
 })
 
-type RecordType = 'aduceri' | 'procese' | 'rap'
-
 interface ModuleRecord {
   id: string
   type: RecordType
@@ -208,6 +207,7 @@ interface ModuleRecord {
   date: string
   registrationDate?: string
   location?: string
+  imageData?: string | null
   sector: string
   owner: string
   status: 'ACTIV' | 'FINISAT' | 'EXPIRAT'
@@ -229,23 +229,6 @@ const recordIdCounters: Record<RecordType, number> = {
   procese: records.filter((record) => record.type === 'procese').reduce((max, record) => Math.max(max, Number(record.id.replace('PV-', '')) || 0), 0),
   rap: records.filter((record) => record.type === 'rap').reduce((max, record) => Math.max(max, Number(record.id.replace('RAP-', '')) || 0), 0),
 }
-
-const dateOnlySchema = z.string()
-  .regex(/^\d{4}-\d{2}-\d{2}$/)
-  .refine((value) => !Number.isNaN(Date.parse(`${value}T00:00:00`)) && new Date(`${value}T00:00:00`).toISOString().slice(0, 10) === value)
-
-const recordInputSchema = z.object({
-  title: z.string().trim().max(200).optional(),
-  number: z.string().trim().max(100).optional(),
-  materialNumber: z.string().trim().max(100).optional(),
-  category: z.enum(['MAI', 'DAC', 'DCA']).optional(),
-  documentType: z.enum(['ONLINE', 'FIZIC']).optional(),
-  date: dateOnlySchema.optional(),
-  registrationDate: dateOnlySchema.optional(),
-  location: z.string().trim().max(300).optional(),
-  sector: z.string().trim().max(100).optional(),
-  status: z.enum(['ACTIV', 'FINISAT']).optional(),
-}).strict()
 
 function isRecordType(value: string): value is RecordType {
   return value === 'aduceri' || value === 'procese' || value === 'rap'
@@ -314,20 +297,9 @@ app.post('/api/records/:type', requireAuth, (req: AuthRequest, res) => {
     res.status(400).json({ error: 'Data este obligatorie' })
     return
   }
-  if (type === 'aduceri' && !body.title?.trim()) {
-    res.status(400).json({ error: 'Titlul este obligatoriu' })
-    return
-  }
-  if (type === 'aduceri' && (!body.number?.trim() || !body.location?.trim() || !body.registrationDate)) {
-    res.status(400).json({ error: 'Numărul, data înregistrării și locul aducerii silite sunt obligatorii' })
-    return
-  }
-  if (type === 'procese' && (!body.number?.trim() || !body.category || !body.documentType)) {
-    res.status(400).json({ error: 'Numărul, categoria și tipul procesului verbal sunt obligatorii' })
-    return
-  }
-  if (type === 'rap' && (!body.number?.trim() || !body.materialNumber?.trim())) {
-    res.status(400).json({ error: 'Numărul RAP și numărul materialului R-2 sunt obligatorii' })
+  const validationError = recordCreateValidationError(type, body)
+  if (validationError) {
+    res.status(400).json({ error: validationError })
     return
   }
   const prefix = type === 'aduceri' ? 'AS' : type === 'procese' ? 'PV' : 'RAP'
@@ -343,6 +315,7 @@ app.post('/api/records/:type', requireAuth, (req: AuthRequest, res) => {
     date: body.date,
     registrationDate: type === 'aduceri' ? body.registrationDate : undefined,
     location: type === 'aduceri' ? body.location?.trim() : undefined,
+    imageData: type === 'aduceri' ? undefined : body.imageData,
     sector: assignedSector(req, body.sector),
     owner: req.user.name,
     status: type === 'aduceri' && body.status === 'FINISAT' ? 'FINISAT' : 'ACTIV',
@@ -373,6 +346,10 @@ app.put('/api/records/:type/:id', requireAuth, (req: AuthRequest, res) => {
     return
   }
   const body = parsed.data
+  if (record.type !== 'aduceri' && (body.imageData === null || (!record.imageData && !body.imageData))) {
+    res.status(400).json({ error: 'Fotografia este obligatorie pentru procese-verbale și RAP' })
+    return
+  }
   if (body.title !== undefined) record.title = body.title.trim()
   if (body.number !== undefined) record.number = body.number
   if (body.materialNumber !== undefined) record.materialNumber = body.materialNumber.trim()
@@ -381,6 +358,7 @@ app.put('/api/records/:type/:id', requireAuth, (req: AuthRequest, res) => {
   if (body.date !== undefined) record.date = body.date
   if (body.registrationDate !== undefined) record.registrationDate = body.registrationDate
   if (body.location !== undefined) record.location = body.location.trim()
+  if (body.imageData !== undefined) record.imageData = body.imageData
   if (req.user?.role === 'SUPER_ADMIN' && body.sector !== undefined) {
     record.sector = assignedSector(req, body.sector)
   }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { BrowserRouter, Navigate, Route, Routes, useNavigate } from 'react-router-dom'
 import {
   Activity,
@@ -107,8 +107,47 @@ const API_BASE_URL = (
   (import.meta.env.DEV ? 'http://127.0.0.1:3001' : window.location.origin)
 ).replace(/\/$/, '')
 
+let activeApiRequests = 0
+const apiRequestListeners = new Set<() => void>()
+
+function subscribeToApiRequests(listener: () => void) {
+  apiRequestListeners.add(listener)
+  return () => apiRequestListeners.delete(listener)
+}
+
+function notifyApiRequestListeners() {
+  apiRequestListeners.forEach((listener) => listener())
+}
+
+function apiFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  activeApiRequests += 1
+  notifyApiRequestListeners()
+  const finish = () => {
+    activeApiRequests = Math.max(0, activeApiRequests - 1)
+    notifyApiRequestListeners()
+  }
+  try {
+    return window['fetch'](input, init).finally(finish)
+  } catch (error) {
+    finish()
+    throw error
+  }
+}
+
+function useApiRequestCount() {
+  return useSyncExternalStore(
+    subscribeToApiRequests,
+    () => activeApiRequests,
+    () => 0,
+  )
+}
+
 function apiUrl(path: string): string {
   return `${API_BASE_URL}${path}`
+}
+
+function LoadingSpinner() {
+  return <span className="loading-spinner" aria-hidden="true"/>
 }
 
 const navItems = [
@@ -159,6 +198,7 @@ function Login({ onLogin, branding, brandingError }: { onLogin: (user: User) => 
   const [login, setLogin] = useState('')
   const [password, setPassword] = useState('')
   const [error, setError] = useState('')
+  const [loggingIn, setLoggingIn] = useState(false)
 
   async function submit(event: React.FormEvent) {
     event.preventDefault()
@@ -167,8 +207,10 @@ function Login({ onLogin, branding, brandingError }: { onLogin: (user: User) => 
       setError('Completați numele de utilizator și parola.')
       return
     }
+    setLoggingIn(true)
+    setError('')
     try {
-      const response = await fetch(apiUrl('/api/auth/login'), {
+      const response = await apiFetch(apiUrl('/api/auth/login'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ login: account, password }),
@@ -191,6 +233,8 @@ function Login({ onLogin, branding, brandingError }: { onLogin: (user: User) => 
       setError((await response.json()).error || 'Utilizator sau parolă incorectă.')
     } catch {
       setError('Serviciul de autentificare nu este disponibil.')
+    } finally {
+      setLoggingIn(false)
     }
   }
 
@@ -225,7 +269,9 @@ function Login({ onLogin, branding, brandingError }: { onLogin: (user: User) => 
               </button>
             </div>
           </label>
-          <button className="login-button" type="submit">Autentificare <ChevronRight size={18} /></button>
+          <button className="login-button" type="submit" disabled={loggingIn}>
+            {loggingIn ? <><LoadingSpinner/>Se verifică datele…</> : <>Autentificare <ChevronRight size={18} /></>}
+          </button>
         </form>
         <p className="login-hint">Conturile sunt create exclusiv de administratorul sistemului.</p>
       </section>
@@ -246,7 +292,7 @@ function Shell({ user, onLogout, branding, brandingError, onBrandingChange }: { 
 
   useEffect(() => {
     let active = true
-    fetch(apiUrl('/api/profile/avatar'), { headers: sessionHeaders(user) })
+    apiFetch(apiUrl('/api/profile/avatar'), { headers: sessionHeaders(user) })
       .then(async (response) => {
         if (!response.ok) {
           const body = await response.json() as { error?: string }
@@ -270,7 +316,7 @@ function Shell({ user, onLogout, branding, brandingError, onBrandingChange }: { 
     let active = true
     async function sendHeartbeat() {
       try {
-        const response = await fetch(apiUrl('/api/presence/heartbeat'), {
+        const response = await apiFetch(apiUrl('/api/presence/heartbeat'), {
           method: 'POST',
           headers: sessionHeaders(user),
         })
@@ -299,7 +345,7 @@ function Shell({ user, onLogout, branding, brandingError, onBrandingChange }: { 
 
   useEffect(() => {
     let active = true
-    fetch(apiUrl('/api/notifications'), { headers: sessionHeaders(user) })
+    apiFetch(apiUrl('/api/notifications'), { headers: sessionHeaders(user) })
       .then(async (response) => {
         if (!response.ok) throw new Error('Numărul notificărilor necitite nu a putut fi încărcat.')
         return await response.json() as { isRead: boolean }[]
@@ -439,7 +485,7 @@ function Dashboard({ user, presenceUsers, presenceError, presenceLoading }: { us
 
   useEffect(() => {
     let active = true
-    fetch(apiUrl('/api/statistics'), { headers: sessionHeaders(user) })
+    apiFetch(apiUrl('/api/statistics'), { headers: sessionHeaders(user) })
       .then(async (response) => {
         if (!response.ok) throw new Error((await response.json()).error || 'Statistica nu a putut fi încărcată.')
         return await response.json() as StatisticsData
@@ -514,19 +560,29 @@ function Dashboard({ user, presenceUsers, presenceError, presenceLoading }: { us
 function Profile({ user, avatarData, avatarError, onAvatarChange }: { user: User; avatarData: string | null; avatarError: string; onAvatarChange: (imageData: string | null) => void }) {
   const [fileName, setFileName] = useState('')
   const [error, setError] = useState('')
+  const [success, setSuccess] = useState('')
+  const [reading, setReading] = useState(false)
   const [saving, setSaving] = useState(false)
 
   function uploadAvatar(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.currentTarget.files?.[0]
     if (!file) return
+    setError('')
+    setSuccess('')
     if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || file.size > 5 * 1024 * 1024) {
       setError('Imaginea trebuie să fie PNG, JPG sau WebP și să nu depășească 5 MB.')
       event.currentTarget.value = ''
       return
     }
+    setFileName(file.name)
+    setReading(true)
     const reader = new FileReader()
-    reader.onerror = () => setError('Imaginea nu a putut fi citită.')
+    reader.onerror = () => {
+      setReading(false)
+      setError('Imaginea nu a putut fi citită.')
+    }
     reader.onload = () => {
+      setReading(false)
       if (typeof reader.result !== 'string') {
         setError('Imaginea nu a putut fi citită.')
         return
@@ -540,8 +596,9 @@ function Profile({ user, avatarData, avatarError, onAvatarChange }: { user: User
   async function saveAvatar(imageData: string | null, selectedName = '') {
     setSaving(true)
     setError('')
+    setSuccess('')
     try {
-      const response = await fetch(apiUrl('/api/profile/avatar'), {
+      const response = await apiFetch(apiUrl('/api/profile/avatar'), {
         method: 'PUT',
         headers: sessionHeaders(user, true),
         body: JSON.stringify({ imageData }),
@@ -553,6 +610,7 @@ function Profile({ user, avatarData, avatarError, onAvatarChange }: { user: User
       const result = await response.json() as { imageData: string | null }
       onAvatarChange(result.imageData)
       setFileName(selectedName)
+      setSuccess(imageData ? 'Poza de profil a fost salvată.' : 'Poza de profil a fost eliminată.')
     } catch (saveError) {
       setError(saveError instanceof Error ? saveError.message : 'Poza de profil nu a putut fi salvată.')
     } finally {
@@ -564,7 +622,13 @@ function Profile({ user, avatarData, avatarError, onAvatarChange }: { user: User
     <>
       <div className="page-heading"><div><span className="eyebrow">CONT PERSONAL</span><h1>Profilul meu</h1><p>Informații despre cont și atribuiri.</p></div></div>
       <section className="profile-layout">
-        <article className="profile-card"><div className="profile-cover"/><UserAvatar user={user} imageData={avatarData} className="profile-avatar"/><h2>{user.name}</h2><p>{user.position}</p><span className="status"><i/>Cont activ</span><div className="profile-avatar-controls"><FilePicker id="profile-avatar-file" accept="image/png,image/jpeg,image/webp" fileName={fileName} hint="PNG, JPG sau WebP · maximum 5 MB" onChange={uploadAvatar}/>{avatarData && <button type="button" className="secondary-button" disabled={saving} onClick={() => void saveAvatar(null)}>Elimină poza</button>}{(error || avatarError) && <span className="profile-avatar-error" role="alert">{error || avatarError}</span>}</div></article>
+        <article className="profile-card"><div className="profile-cover"/><UserAvatar user={user} imageData={avatarData} className="profile-avatar"/><h2>{user.name}</h2><p>{user.position}</p><span className="status"><i/>Cont activ</span><div className="profile-avatar-controls">
+          <FilePicker id="profile-avatar-file" accept="image/png,image/jpeg,image/webp" fileName={fileName} hint="PNG, JPG sau WebP · maximum 5 MB" buttonText="Alege fotografia" disabled={saving || reading} onChange={uploadAvatar}/>
+          {(reading || saving) && <span className="upload-feedback" role="status"><LoadingSpinner/>{reading ? 'Se citește fotografia…' : 'Se salvează fotografia…'}</span>}
+          {success && <span className="upload-success" role="status">{success}</span>}
+          {avatarData && <button type="button" className="secondary-button" disabled={saving || reading} onClick={() => void saveAvatar(null)}>Elimină poza</button>}
+          {(error || avatarError) && <span className="profile-avatar-error" role="alert">{error || avatarError}</span>}
+        </div></article>
         <article className="panel profile-details"><div className="panel-heading"><div><span>DATE CONT</span><h2>Informații personale</h2></div><button className="secondary-button">Editează</button></div><div className="detail-grid">{[['Utilizator',user.login],['Prenume',user.name.split(' ')[0]],['Nume',user.name.split(' ').slice(1).join(' ')],['Telefon',user.phone],['Funcție',user.position],['Grad',user.rank],['Sector / Sectoare',user.sector],['Rol',user.role],['Creat la','26.11.2026']].map(([label,value]) => <div key={label}><span>{label}</span><strong>{value}</strong></div>)}</div></article>
       </section>
     </>
@@ -587,7 +651,7 @@ function IssueReportsPage({ user }: { user: User }) {
 
   const loadReports = useCallback(async () => {
     try {
-      const response = await fetch(apiUrl('/api/issues'), { headers: sessionHeaders(user) })
+      const response = await apiFetch(apiUrl('/api/issues'), { headers: sessionHeaders(user) })
       if (!response.ok) {
         const body = await response.json() as { error?: string }
         throw new Error(body.error || 'Raportările nu au putut fi încărcate.')
@@ -632,7 +696,7 @@ function IssueReportsPage({ user }: { user: User }) {
     setSaving(true)
     setError('')
     try {
-      const response = await fetch(apiUrl('/api/issues'), {
+      const response = await apiFetch(apiUrl('/api/issues'), {
         method: 'POST',
         headers: sessionHeaders(user, true),
         body: JSON.stringify({ title, description, screenshotData }),
@@ -657,7 +721,7 @@ function IssueReportsPage({ user }: { user: User }) {
     setSavingReportId(report.id)
     setError('')
     try {
-      const response = await fetch(apiUrl(`/api/issues/${report.id}`), {
+      const response = await apiFetch(apiUrl(`/api/issues/${report.id}`), {
         method: 'PUT',
         headers: sessionHeaders(user, true),
         body: JSON.stringify({
@@ -736,6 +800,7 @@ type ModuleRecord = {
   date: string
   registrationDate?: string
   location?: string
+  imageData?: string | null
   sector: string
   owner: string
   status: 'ACTIV' | 'FINISAT' | 'EXPIRAT'
@@ -747,21 +812,76 @@ function RecordsModule({ user, type, title }: { user: User; type: ModuleRecord['
   const [dialogOpen, setDialogOpen] = useState(false)
   const [editing, setEditing] = useState<ModuleRecord | null>(null)
   const [error, setError] = useState('')
+  const [success, setSuccess] = useState('')
+  const [loading, setLoading] = useState(true)
+  const [saving, setSaving] = useState(false)
+  const [readingImage, setReadingImage] = useState(false)
+  const [imageData, setImageData] = useState<string | null>(null)
+  const [imageName, setImageName] = useState('')
+  const [imageError, setImageError] = useState('')
 
   const loadRecords = useCallback(async () => {
+    setLoading(true)
     try {
-      const response = await fetch(apiUrl(`/api/records/${type}`), { headers: sessionHeaders(user) })
-      if (!response.ok) throw new Error('Nu s-au putut încărca înregistrările.')
+      const response = await apiFetch(apiUrl(`/api/records/${type}`), { headers: sessionHeaders(user) })
+      if (!response.ok) throw new Error((await response.json()).error || 'Nu s-au putut încărca înregistrările.')
       setRecords(await response.json())
+      setError('')
     } catch (loadError) {
       setError(loadError instanceof Error ? loadError.message : 'Eroare la încărcare.')
+    } finally {
+      setLoading(false)
     }
   }, [type, user])
 
   useEffect(() => { void loadRecords() }, [loadRecords])
 
+  function openRecordDialog(record: ModuleRecord | null) {
+    setEditing(record)
+    setReadingImage(false)
+    setImageData(record?.imageData || null)
+    setImageName(record?.imageData ? 'Fotografie deja atașată' : '')
+    setImageError('')
+    setError('')
+    setSuccess('')
+    setDialogOpen(true)
+  }
+
+  function uploadRecordImage(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.currentTarget.files?.[0]
+    if (!file) return
+    setImageError('')
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || file.size > 5 * 1024 * 1024) {
+      setImageError('Fotografia trebuie să fie PNG, JPG sau WebP și să nu depășească 5 MB.')
+      event.currentTarget.value = ''
+      return
+    }
+    setReadingImage(true)
+    const reader = new FileReader()
+    reader.onerror = () => {
+      setReadingImage(false)
+      setImageError('Fotografia nu a putut fi citită.')
+    }
+    reader.onload = () => {
+      setReadingImage(false)
+      if (typeof reader.result !== 'string') {
+        setImageError('Fotografia nu a putut fi citită.')
+        return
+      }
+      setImageData(reader.result)
+      setImageName(file.name)
+    }
+    reader.readAsDataURL(file)
+    event.currentTarget.value = ''
+  }
+
   async function submitRecord(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    if (type !== 'aduceri' && !imageData) {
+      setImageError('Atașați o fotografie pentru a salva această înregistrare.')
+      return
+    }
+    if (readingImage) return
     const form = new FormData(event.currentTarget)
     const payload = {
       title: type === 'procese' ? 'Proces verbal' : type === 'rap' ? 'Raport operativ' : String(form.get('title') || '').trim(),
@@ -772,6 +892,7 @@ function RecordsModule({ user, type, title }: { user: User; type: ModuleRecord['
       date: String(form.get('date') || ''),
       registrationDate: type === 'aduceri' ? String(form.get('registrationDate') || '') : undefined,
       location: String(form.get('location') || '').trim(),
+      imageData: type === 'aduceri' ? undefined : imageData,
       sector: user.role === 'SUPER_ADMIN'
         ? String(form.get('sector') || 'Sector 1')
         : editing?.sector || (user.role === 'SECTOR_CHIEF' ? 'Sector 1' : 'Sector 2'),
@@ -780,24 +901,36 @@ function RecordsModule({ user, type, title }: { user: User; type: ModuleRecord['
     const url = editing
       ? apiUrl(`/api/records/${type}/${editing.id}`)
       : apiUrl(`/api/records/${type}`)
-    const response = await fetch(url, {
-      method: editing ? 'PUT' : 'POST',
-      headers: sessionHeaders(user, true),
-      body: JSON.stringify(payload),
-    })
-    if (!response.ok) {
-      setError((await response.json()).error || 'Operațiunea nu a putut fi finalizată.')
-      return
-    }
-    setDialogOpen(false)
-    setEditing(null)
+    setSaving(true)
     setError('')
-    await loadRecords()
+    setImageError('')
+    setSuccess('')
+    try {
+      const response = await apiFetch(url, {
+        method: editing ? 'PUT' : 'POST',
+        headers: sessionHeaders(user, true),
+        body: JSON.stringify(payload),
+      })
+      if (!response.ok) {
+        setError((await response.json()).error || 'Operațiunea nu a putut fi finalizată.')
+        return
+      }
+      setDialogOpen(false)
+      setEditing(null)
+      setImageData(null)
+      setImageName('')
+      setSuccess(editing ? 'Înregistrarea a fost actualizată.' : 'Înregistrarea a fost salvată.')
+      await loadRecords()
+    } catch (saveError) {
+      setError(saveError instanceof Error ? saveError.message : 'Operațiunea nu a putut fi finalizată.')
+    } finally {
+      setSaving(false)
+    }
   }
 
   async function deleteRecord(record: ModuleRecord) {
     if (!window.confirm(`Ștergeți înregistrarea ${record.id}?`)) return
-    const response = await fetch(apiUrl(`/api/records/${type}/${record.id}`), {
+    const response = await apiFetch(apiUrl(`/api/records/${type}/${record.id}`), {
       method: 'DELETE',
       headers: sessionHeaders(user),
     })
@@ -811,14 +944,15 @@ function RecordsModule({ user, type, title }: { user: User; type: ModuleRecord['
     <>
       <div className="page-heading">
         <div><span className="eyebrow">MODUL DE GESTIUNE</span><h1>{title}</h1><p>Înregistrări accesibile în {user.sector}</p></div>
-        {user.role !== 'SECTOR_CHIEF' && <button className="primary-button" onClick={() => { setEditing(null); setDialogOpen(true) }}><Plus size={17}/> Adaugă înregistrare</button>}
+        {user.role !== 'SECTOR_CHIEF' && <button className="primary-button" onClick={() => openRecordDialog(null)}><Plus size={17}/> Adaugă înregistrare</button>}
       </div>
       {error && <div className="form-error">{error}</div>}
+      {success && <div className="form-success" role="status">{success}</div>}
       <section className="panel records-panel">
         <div className="table-search"><div className="search-box"><Search size={16}/><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder={`Căutare în ${title.toLowerCase()}`}/></div></div>
         <div className="table-wrap">
           <table>
-            <thead><tr>{type === 'aduceri' ? <><th>Număr</th><th>Persoană / obiect</th><th>Locul aducerii silite</th><th>Data înregistrării</th><th>Data aducerii</th><th>Tip</th></> : type === 'procese' ? <><th>Cod</th><th>Număr proces verbal</th><th>Categorie</th><th>Tip</th><th>Sector</th><th>Data</th><th>Adăugat de</th></> : <><th>Cod</th><th>Număr RAP</th><th>Număr material R-2</th><th>Sector</th><th>Data</th><th>Adăugat de</th></>}<th/></tr></thead>
+            <thead><tr>{type === 'aduceri' ? <><th>Număr</th><th>Persoană / obiect</th><th>Locul aducerii silite</th><th>Data înregistrării</th><th>Data aducerii</th><th>Tip</th></> : type === 'procese' ? <><th>Cod</th><th>Număr proces verbal</th><th>Categorie</th><th>Tip</th><th>Fotografie</th><th>Sector</th><th>Data</th><th>Adăugat de</th></> : <><th>Cod</th><th>Număr RAP</th><th>Număr material R-2</th><th>Fotografie</th><th>Sector</th><th>Data</th><th>Adăugat de</th></>}<th/></tr></thead>
             <tbody>
               {visibleRecords.map((record) => (
                 <tr key={record.id}>
@@ -835,27 +969,36 @@ function RecordsModule({ user, type, title }: { user: User; type: ModuleRecord['
                     <>
                       <td><strong>{record.id}</strong></td>
                       <td>{record.number || '—'}</td>
-                      {type === 'procese' && <><td>{record.category || '—'}</td><td>{record.documentType || '—'}</td></>}
                       {type === 'procese' ? (
-                        <><td>{record.sector}</td><td>{record.date.split('-').reverse().join('.')}</td><td>{record.owner}</td></>
+                        <>
+                          <td>{record.category || '—'}</td><td>{record.documentType || '—'}</td>
+                          <td>{record.imageData ? <img className="record-photo-thumb" src={record.imageData} alt={`Fotografie pentru ${record.number || record.id}`}/> : '—'}</td>
+                          <td>{record.sector}</td><td>{record.date.split('-').reverse().join('.')}</td><td>{record.owner}</td>
+                        </>
                       ) : (
-                        <><td>{record.materialNumber || '—'}</td><td>{record.sector}</td><td>{record.date.split('-').reverse().join('.')}</td><td>{record.owner}</td></>
+                        <>
+                          <td>{record.materialNumber || '—'}</td>
+                          <td>{record.imageData ? <img className="record-photo-thumb" src={record.imageData} alt={`Fotografie pentru ${record.number || record.id}`}/> : '—'}</td>
+                          <td>{record.sector}</td><td>{record.date.split('-').reverse().join('.')}</td><td>{record.owner}</td>
+                        </>
                       )}
                     </>
                   )}
-                  <td><div className="row-actions"><button className="icon-button" aria-label="Editare" onClick={() => { setEditing(record); setDialogOpen(true) }}><Pencil size={15}/></button><button className="icon-button" aria-label="Ștergere" onClick={() => void deleteRecord(record)}><Trash2 size={15}/></button></div></td>
+                  <td><div className="row-actions"><button className="icon-button" aria-label="Editare" onClick={() => openRecordDialog(record)}><Pencil size={15}/></button><button className="icon-button" aria-label="Ștergere" onClick={() => void deleteRecord(record)}><Trash2 size={15}/></button></div></td>
                 </tr>
               ))}
             </tbody>
           </table>
-          {visibleRecords.length === 0 && <div className="empty-table">Nu există înregistrări care să corespundă căutării.</div>}
+          {loading
+            ? <div className="empty-table loading-message"><LoadingSpinner/>Se încarcă înregistrările…</div>
+            : visibleRecords.length === 0 && <div className="empty-table">Nu există înregistrări care să corespundă căutării.</div>}
         </div>
       </section>
 
       {dialogOpen && (
-        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setDialogOpen(false) }}>
+        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (!saving && !readingImage && event.target === event.currentTarget) setDialogOpen(false) }}>
           <section className="modal-card" role="dialog" aria-modal="true" aria-labelledby="record-modal-title">
-            <div className="modal-heading"><div><span className="eyebrow">{editing ? 'MODIFICARE' : 'ÎNREGISTRARE NOUĂ'}</span><h2 id="record-modal-title">{title}</h2></div><button className="icon-button" onClick={() => setDialogOpen(false)}><X size={18}/></button></div>
+            <div className="modal-heading"><div><span className="eyebrow">{editing ? 'MODIFICARE' : 'ÎNREGISTRARE NOUĂ'}</span><h2 id="record-modal-title">{title}</h2></div><button className="icon-button" disabled={saving || readingImage} onClick={() => setDialogOpen(false)}><X size={18}/></button></div>
             <form className="record-form" onSubmit={submitRecord}>
               {type === 'aduceri' && <label><span>Persoană / obiect</span><input name="title" defaultValue={editing?.title || ''} required/></label>}
               {type === 'aduceri' ? (
@@ -872,6 +1015,13 @@ function RecordsModule({ user, type, title }: { user: User; type: ModuleRecord['
                 <label><span>Categorie</span><select name="category" defaultValue={editing?.category || 'MAI'} required><option>MAI</option><option>DAC</option><option>DCA</option></select></label>
                 <label><span>Tip document</span><select name="documentType" defaultValue={editing?.documentType || 'ONLINE'} required><option>ONLINE</option><option>FIZIC</option></select></label>
               </>}
+              {type !== 'aduceri' && <div className="record-photo-field">
+                <span>Fotografie obligatorie</span>
+                <FilePicker id={`record-photo-${type}`} accept="image/png,image/jpeg,image/webp" fileName={imageName} hint="PNG, JPG sau WebP · maximum 5 MB" buttonText="Alege fotografia" disabled={saving || readingImage} onChange={uploadRecordImage}/>
+                {readingImage && <span className="upload-feedback" role="status"><LoadingSpinner/>Se citește fotografia…</span>}
+                {imageData && <img className="record-photo-preview" src={imageData} alt="Previzualizarea fotografiei atașate"/>}
+                {imageError && <span className="profile-avatar-error" role="alert">{imageError}</span>}
+              </div>}
               {type === 'aduceri' ? (
                 <>
                   <label><span>Data înregistrării aducerii silite</span><input type="date" name="registrationDate" defaultValue={editing?.registrationDate || editing?.date || new Date().toISOString().slice(0, 10)} required/></label>
@@ -881,7 +1031,8 @@ function RecordsModule({ user, type, title }: { user: User; type: ModuleRecord['
                 <label><span>Data</span><input type="date" name="date" defaultValue={editing?.date || new Date().toISOString().slice(0, 10)} required/></label>
               )}
               {type !== 'aduceri' && user.role === 'SUPER_ADMIN' && <label><span>Sector</span><select name="sector" defaultValue={editing?.sector || 'Sector 1'}><option>Sector 1</option><option>Sector 2</option><option>Sector 3</option><option>Sector 4</option></select></label>}
-              <div className="modal-actions"><button type="button" className="secondary-button" onClick={() => setDialogOpen(false)}>Anulează</button><button type="submit" className="primary-button">Salvează</button></div>
+              {error && <div className="form-error form-wide" role="alert">{error}</div>}
+              <div className="modal-actions"><button type="button" className="secondary-button" disabled={saving || readingImage} onClick={() => setDialogOpen(false)}>Anulează</button><button type="submit" className="primary-button" disabled={saving || readingImage}>{saving ? <><LoadingSpinner/>Se salvează…</> : 'Salvează'}</button></div>
             </form>
           </section>
         </div>
@@ -914,7 +1065,7 @@ function TrashBin({ user }: { user: User }) {
 
   const loadTrash = useCallback(async () => {
     try {
-      const response = await fetch(apiUrl('/api/trash'), { headers: sessionHeaders(user) })
+      const response = await apiFetch(apiUrl('/api/trash'), { headers: sessionHeaders(user) })
       if (!response.ok) throw new Error((await response.json()).error || 'Coșul de gunoi nu a putut fi încărcat.')
       setItems(await response.json())
       setError('')
@@ -929,7 +1080,7 @@ function TrashBin({ user }: { user: User }) {
     const url = item.itemType === 'file'
       ? apiUrl(`/api/trash/files/${item.id}/restore`)
       : apiUrl(`/api/trash/records/${item.recordType}/${item.id}/restore`)
-    const response = await fetch(url, { method: 'PUT', headers: sessionHeaders(user) })
+    const response = await apiFetch(url, { method: 'PUT', headers: sessionHeaders(user) })
     if (!response.ok) {
       setError((await response.json()).error || 'Elementul nu a putut fi restaurat.')
       return
@@ -942,7 +1093,7 @@ function TrashBin({ user }: { user: User }) {
     const url = item.itemType === 'file'
       ? apiUrl(`/api/trash/files/${item.id}`)
       : apiUrl(`/api/trash/records/${item.recordType}/${item.id}`)
-    const response = await fetch(url, { method: 'DELETE', headers: sessionHeaders(user) })
+    const response = await apiFetch(url, { method: 'DELETE', headers: sessionHeaders(user) })
     if (!response.ok) {
       setError((await response.json()).error || 'Elementul nu a putut fi șters definitiv.')
       return
@@ -993,7 +1144,7 @@ function StatisticsPage({ user }: { user: User }) {
     if (sector !== 'Toate sectoarele') query.set('sector', sector)
     if (from) query.set('from', from)
     if (to) query.set('to', to)
-    void fetch(apiUrl(`/api/statistics?${query}`), { headers: sessionHeaders(user) })
+    void apiFetch(apiUrl(`/api/statistics?${query}`), { headers: sessionHeaders(user) })
       .then(async (response) => {
         if (!response.ok) throw new Error((await response.json()).error || 'Statisticile nu au putut fi încărcate.')
         setData(await response.json())
@@ -1046,7 +1197,7 @@ function AuditJournal({ user }: { user: User }) {
 
   const loadAudit = useCallback(async () => {
     try {
-      const response = await fetch(apiUrl('/api/audit'), { headers: sessionHeaders(user) })
+      const response = await apiFetch(apiUrl('/api/audit'), { headers: sessionHeaders(user) })
       if (!response.ok) throw new Error((await response.json()).error || 'Jurnalul nu a putut fi încărcat.')
       setEntries(await response.json())
     } catch (loadError) {
@@ -1104,7 +1255,7 @@ function SettingsPage({ user, onBrandingChange }: { user: User; onBrandingChange
 
   const loadSettings = useCallback(async () => {
     try {
-      const response = await fetch(apiUrl('/api/settings'), { headers: sessionHeaders(user) })
+      const response = await apiFetch(apiUrl('/api/settings'), { headers: sessionHeaders(user) })
       if (!response.ok) throw new Error((await response.json()).error || 'Setările nu au putut fi încărcate.')
       setSettings(await response.json())
       setError('')
@@ -1158,7 +1309,7 @@ function SettingsPage({ user, onBrandingChange }: { user: User; onBrandingChange
     event.preventDefault()
     if (!settings) return
     try {
-      const response = await fetch(apiUrl('/api/settings'), {
+      const response = await apiFetch(apiUrl('/api/settings'), {
         method: 'PUT',
         headers: sessionHeaders(user, true),
         body: JSON.stringify(settings),
@@ -1253,17 +1404,21 @@ function SettingsPage({ user, onBrandingChange }: { user: User; onBrandingChange
   )
 }
 
-function FilePicker({ id, accept, fileName, hint, onChange }: {
+function FilePicker({ id, accept, fileName, hint, onChange, multiple = false, directory = false, buttonText = 'Alege un fișier', disabled = false }: {
   id: string
-  accept: string
+  accept?: string
   fileName: string
   hint: string
   onChange: (event: React.ChangeEvent<HTMLInputElement>) => void
+  multiple?: boolean
+  directory?: boolean
+  buttonText?: string
+  disabled?: boolean
 }) {
   return (
-    <div className="file-picker">
-      <input id={id} className="file-picker-input" type="file" accept={accept} aria-describedby={`${id}-hint`} onChange={onChange}/>
-      <label className="file-picker-button" htmlFor={id}><Upload size={18}/><span>Alege un fișier</span></label>
+    <div className={disabled ? 'file-picker disabled' : 'file-picker'}>
+      <input id={id} className="file-picker-input" type="file" accept={accept} multiple={multiple} webkitdirectory={directory ? '' : undefined} aria-describedby={`${id}-hint`} disabled={disabled} onChange={onChange}/>
+      <label className="file-picker-button" htmlFor={id}><Upload size={18}/><span>{buttonText}</span></label>
       <span className="file-picker-name">{fileName || 'Niciun fișier selectat'}</span>
       <small id={`${id}-hint`}>{hint}</small>
     </div>
@@ -1286,7 +1441,7 @@ function NotesPage({ user }: { user: User }) {
 
   const loadNotes = useCallback(async () => {
     try {
-      const response = await fetch(apiUrl('/api/notes'), { headers: sessionHeaders(user) })
+      const response = await apiFetch(apiUrl('/api/notes'), { headers: sessionHeaders(user) })
       if (!response.ok) {
         const body = await response.json() as { error?: string }
         throw new Error(body.error || 'Notițele nu au putut fi încărcate.')
@@ -1348,7 +1503,7 @@ function NotesPage({ user }: { user: User }) {
     setSaving(true)
     setError('')
     try {
-      const response = await fetch(
+      const response = await apiFetch(
         editingId ? apiUrl(`/api/notes/${editingId}`) : apiUrl('/api/notes'),
         {
           method: editingId ? 'PUT' : 'POST',
@@ -1371,7 +1526,7 @@ function NotesPage({ user }: { user: User }) {
 
   async function togglePin(note: PersonalNote) {
     try {
-      const response = await fetch(apiUrl(`/api/notes/${note.id}`), {
+      const response = await apiFetch(apiUrl(`/api/notes/${note.id}`), {
         method: 'PUT',
         headers: sessionHeaders(user, true),
         body: JSON.stringify({ pinned: !note.pinned }),
@@ -1389,7 +1544,7 @@ function NotesPage({ user }: { user: User }) {
   async function deleteNote(note: PersonalNote) {
     if (!window.confirm(`Ștergeți notița „${note.title}”?`)) return
     try {
-      const response = await fetch(apiUrl(`/api/notes/${note.id}`), {
+      const response = await apiFetch(apiUrl(`/api/notes/${note.id}`), {
         method: 'DELETE',
         headers: sessionHeaders(user),
       })
@@ -1475,7 +1630,7 @@ function PasswordVaultPage({ user }: { user: User }) {
 
   const loadEntries = useCallback(async () => {
     try {
-      const response = await fetch(apiUrl('/api/vault'), { headers: sessionHeaders(user) })
+      const response = await apiFetch(apiUrl('/api/vault'), { headers: sessionHeaders(user) })
       if (!response.ok) {
         const body = await response.json() as { error?: string }
         if (response.status === 503) setLocked(true)
@@ -1533,7 +1688,7 @@ function PasswordVaultPage({ user }: { user: User }) {
     }
     if (!editingId || password) payload.password = password
     try {
-      const response = await fetch(
+      const response = await apiFetch(
         editingId ? apiUrl(`/api/vault/${editingId}`) : apiUrl('/api/vault'),
         {
           method: editingId ? 'PUT' : 'POST',
@@ -1555,7 +1710,7 @@ function PasswordVaultPage({ user }: { user: User }) {
   }
 
   async function requestPassword(entry: VaultEntry): Promise<string> {
-    const response = await fetch(apiUrl(`/api/vault/${entry.id}/reveal`), {
+    const response = await apiFetch(apiUrl(`/api/vault/${entry.id}/reveal`), {
       method: 'POST',
       headers: sessionHeaders(user),
     })
@@ -1633,7 +1788,7 @@ function PasswordVaultPage({ user }: { user: User }) {
   async function deleteEntry(entry: VaultEntry) {
     if (!window.confirm(`Ștergeți datele salvate pentru „${entry.serviceName}”?`)) return
     try {
-      const response = await fetch(apiUrl(`/api/vault/${entry.id}`), {
+      const response = await apiFetch(apiUrl(`/api/vault/${entry.id}`), {
         method: 'DELETE',
         headers: sessionHeaders(user),
       })
@@ -1732,7 +1887,7 @@ function NotificationsPage({ user, onUnreadChange }: { user: User; onUnreadChang
 
   const loadNotifications = useCallback(async () => {
     try {
-      const response = await fetch(apiUrl('/api/notifications'), {
+      const response = await apiFetch(apiUrl('/api/notifications'), {
         headers: sessionHeaders(user),
       })
       if (!response.ok) throw new Error((await response.json()).error || 'Notificările nu au putut fi încărcate.')
@@ -1750,7 +1905,7 @@ function NotificationsPage({ user, onUnreadChange }: { user: User; onUnreadChang
   useEffect(() => {
     if (user.role !== 'SUPER_ADMIN') return
     let active = true
-    fetch(apiUrl('/api/users'), { headers: sessionHeaders(user) })
+    apiFetch(apiUrl('/api/users'), { headers: sessionHeaders(user) })
       .then(async (response) => {
         if (!response.ok) throw new Error((await response.json()).error || 'Lista utilizatorilor nu a putut fi încărcată.')
         return await response.json() as Recipient[]
@@ -1766,7 +1921,7 @@ function NotificationsPage({ user, onUnreadChange }: { user: User; onUnreadChang
 
   async function markAsRead(item: NotificationItem) {
     try {
-      const response = await fetch(apiUrl(`/api/notifications/${item.id}/read`), {
+      const response = await apiFetch(apiUrl(`/api/notifications/${item.id}/read`), {
         method: 'PUT',
         headers: sessionHeaders(user),
       })
@@ -1780,7 +1935,7 @@ function NotificationsPage({ user, onUnreadChange }: { user: User; onUnreadChang
   async function deleteNotification(item: NotificationItem) {
     if (!window.confirm(`Ștergeți anunțul „${item.title}”?`)) return
     try {
-      const response = await fetch(apiUrl(`/api/notifications/${item.id}`), {
+      const response = await apiFetch(apiUrl(`/api/notifications/${item.id}`), {
         method: 'DELETE',
         headers: sessionHeaders(user),
       })
@@ -1798,7 +1953,7 @@ function NotificationsPage({ user, onUnreadChange }: { user: User; onUnreadChang
       return
     }
     try {
-      const response = await fetch(apiUrl('/api/notifications'), {
+      const response = await apiFetch(apiUrl('/api/notifications'), {
         method: 'POST',
         headers: sessionHeaders(user, true),
         body: JSON.stringify({
@@ -1890,18 +2045,27 @@ function FileManager({ user }: { user: User }) {
   const [folderOpen, setFolderOpen] = useState(false)
   const [folderName, setFolderName] = useState('')
   const [error, setError] = useState('')
+  const [success, setSuccess] = useState('')
+  const [loading, setLoading] = useState(true)
+  const [uploading, setUploading] = useState(false)
+  const [uploadProgress, setUploadProgress] = useState(0)
+  const [uploadError, setUploadError] = useState('')
 
   const loadFiles = useCallback(async () => {
+    setLoading(true)
     try {
       const [folderResponse, fileResponse] = await Promise.all([
-        fetch(apiUrl('/api/files/folders'), { headers: sessionHeaders(user) }),
-        fetch(apiUrl('/api/files'), { headers: sessionHeaders(user) }),
+        apiFetch(apiUrl('/api/files/folders'), { headers: sessionHeaders(user) }),
+        apiFetch(apiUrl('/api/files'), { headers: sessionHeaders(user) }),
       ])
       if (!folderResponse.ok || !fileResponse.ok) throw new Error('Nu s-au putut încărca documentele.')
       setFolders(await folderResponse.json())
       setFiles(await fileResponse.json())
+      setError('')
     } catch (loadError) {
       setError(loadError instanceof Error ? loadError.message : 'Eroare la încărcarea documentelor.')
+    } finally {
+      setLoading(false)
     }
   }, [user])
 
@@ -1909,7 +2073,7 @@ function FileManager({ user }: { user: User }) {
   useEffect(() => {
     if (user.role !== 'SUPER_ADMIN') return
     let active = true
-    void fetch(apiUrl('/api/users'), { headers: sessionHeaders(user) })
+    void apiFetch(apiUrl('/api/users'), { headers: sessionHeaders(user) })
       .then(async (response) => {
         if (!response.ok) throw new Error((await response.json()).error || 'Lista utilizatorilor nu a putut fi încărcată.')
         return await response.json() as { name: string }[]
@@ -1928,11 +2092,20 @@ function FileManager({ user }: { user: User }) {
     setFolderOpen(true)
   }
 
+  function openUploadDialog() {
+    setSelectedFiles([])
+    setUploadMode('files')
+    setUploadError('')
+    setSuccess('')
+    setUploadProgress(0)
+    setUploadOpen(true)
+  }
+
   async function submitFolder(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const name = folderName.trim()
     if (!name) return
-    const response = await fetch(apiUrl('/api/files/folders'), {
+    const response = await apiFetch(apiUrl('/api/files/folders'), {
       method: 'POST',
       headers: sessionHeaders(user, true),
       body: JSON.stringify({ name: name.trim() }),
@@ -1950,50 +2123,69 @@ function FileManager({ user }: { user: User }) {
   async function uploadFile(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (selectedFiles.length === 0) {
-      setError(uploadMode === 'folder' ? 'Selectați o mapă.' : 'Selectați cel puțin un fișier.')
+      setUploadError(uploadMode === 'folder' ? 'Selectați o mapă.' : 'Selectați cel puțin un fișier.')
       return
     }
     const oversized = selectedFiles.find((file) => file.size > 100 * 1024 * 1024)
     if (oversized) {
-      setError(`Fișierul „${oversized.name}” depășește limita de 100 MB.`)
+      setUploadError(`Fișierul „${oversized.name}” depășește limita de 100 MB.`)
       return
     }
-    for (const selectedFile of selectedFiles) {
-      const content = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader()
-        reader.onload = () => resolve(String(reader.result))
-        reader.onerror = () => reject(new Error('Fișierul nu a putut fi citit.'))
-        reader.readAsDataURL(selectedFile)
-      })
-      const response = await fetch(apiUrl('/api/files'), {
-        method: 'POST',
-        headers: sessionHeaders(user, true),
-        body: JSON.stringify({
-          name: selectedFile.name,
-          type: selectedFile.type,
-          size: selectedFile.size,
-          folder: selectedFolder,
-          sector: user.sector.includes('Sector') ? user.sector : 'Sector 1',
-          sharedWith,
-          shareMode,
-          sharedUsers,
-          content,
-        }),
-      })
-      if (!response.ok) {
-        setError((await response.json()).error || 'Fișierul nu a putut fi încărcat.')
-        return
+    setUploading(true)
+    setUploadProgress(0)
+    setUploadError('')
+    setSuccess('')
+    try {
+      for (let index = 0; index < selectedFiles.length; index += 1) {
+        const selectedFile = selectedFiles[index]
+        const content = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader()
+          reader.onload = () => resolve(String(reader.result))
+          reader.onerror = () => reject(new Error(`Fișierul „${selectedFile.name}” nu a putut fi citit.`))
+          reader.readAsDataURL(selectedFile)
+        })
+        const response = await apiFetch(apiUrl('/api/files'), {
+          method: 'POST',
+          headers: sessionHeaders(user, true),
+          body: JSON.stringify({
+            name: selectedFile.name,
+            type: selectedFile.type,
+            size: selectedFile.size,
+            folder: selectedFolder,
+            sector: user.sector.includes('Sector') ? user.sector : 'Sector 1',
+            sharedWith,
+            shareMode,
+            sharedUsers,
+            content,
+          }),
+        })
+        if (!response.ok) {
+          const message = (await response.json()).error || `Fișierul „${selectedFile.name}” nu a putut fi încărcat.`
+          if (index > 0) {
+            setSelectedFiles(selectedFiles.slice(index))
+            setUploadError(`S-au încărcat ${index} fișiere înainte de eroare. ${message} În listă au rămas doar fișierele neîncărcate; puteți reîncerca.`)
+          } else {
+            setUploadError(message)
+          }
+          return
+        }
+        setUploadProgress(index + 1)
       }
+      const completedCount = selectedFiles.length
+      setUploadOpen(false)
+      setSelectedFiles([])
+      setSharedWith([])
+      setSuccess(`${completedCount} ${completedCount === 1 ? 'fișier a fost încărcat' : 'fișiere au fost încărcate'} cu succes.`)
+      await loadFiles()
+    } catch (uploadFailure) {
+      setUploadError(uploadFailure instanceof Error ? uploadFailure.message : 'Fișierele nu au putut fi încărcate.')
+    } finally {
+      setUploading(false)
     }
-    setUploadOpen(false)
-    setSelectedFiles([])
-    setSharedWith([])
-    setError('')
-    await loadFiles()
   }
 
   async function moveToTrash(file: ManagedFile) {
-    const response = await fetch(apiUrl(`/api/files/${file.id}/trash`), {
+    const response = await apiFetch(apiUrl(`/api/files/${file.id}/trash`), {
       method: 'PUT',
       headers: sessionHeaders(user),
     })
@@ -2002,7 +2194,7 @@ function FileManager({ user }: { user: User }) {
   }
 
   async function restoreFile(file: ManagedFile) {
-    const response = await fetch(apiUrl(`/api/files/${file.id}/restore`), {
+    const response = await apiFetch(apiUrl(`/api/files/${file.id}/restore`), {
       method: 'PUT',
       headers: sessionHeaders(user),
     })
@@ -2012,7 +2204,7 @@ function FileManager({ user }: { user: User }) {
 
   async function deleteForever(file: ManagedFile) {
     if (!window.confirm(`Ștergeți definitiv fișierul ${file.name}?`)) return
-    const response = await fetch(apiUrl(`/api/files/${file.id}`), {
+    const response = await apiFetch(apiUrl(`/api/files/${file.id}`), {
       method: 'DELETE',
       headers: sessionHeaders(user),
     })
@@ -2058,8 +2250,9 @@ function FileManager({ user }: { user: User }) {
   )
   return (
     <>
-      <div className="page-heading file-page-heading"><div><span className="eyebrow">SPAȚIU PRIVAT</span><h1>Documente</h1><p>Fișierele din {user.sector}</p></div><div className="heading-actions"><button className="primary-button" onClick={() => setUploadOpen(true)}><Upload size={17}/> Încarcă fișier</button></div></div>
+      <div className="page-heading file-page-heading"><div><span className="eyebrow">SPAȚIU PRIVAT</span><h1>Documente</h1><p>Fișierele din {user.sector}</p></div><div className="heading-actions"><button className="primary-button" onClick={openUploadDialog}><Upload size={17}/> Încarcă fișier</button></div></div>
       {error && <div className="form-error">{error}</div>}
+      {success && <div className="form-success" role="status">{success}</div>}
       <section className="file-manager">
         <aside className="file-sidebar">
           <strong>Acasă</strong>
@@ -2076,12 +2269,12 @@ function FileManager({ user }: { user: User }) {
             {user.role === 'SUPER_ADMIN' && <button onClick={() => void createFolder()}><Plus size={16}/> Dosar nou</button>}
           </div>
           <div className="file-toolbar">
-            <div>{folderView ? <button className="new-button" onClick={() => setUploadOpen(true)}><Plus size={16}/> Nou</button> : <button className="new-button" onClick={() => setFolderView(true)}><ChevronRight size={16}/> Înapoi</button>}</div>
+            <div>{folderView ? <button className="new-button" onClick={openUploadDialog}><Plus size={16}/> Nou</button> : <button className="new-button" onClick={() => setFolderView(true)}><ChevronRight size={16}/> Înapoi</button>}</div>
             <div className="file-toolbar-actions">{!folderView && <button className="secondary-button" onClick={() => void downloadFolder()}><Download size={15}/> Descarcă mapa</button>}<div className="search-box"><Search size={16}/><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Căutare fișiere" /></div></div>
           </div>
           {folderView && activeView === 'files' ? (
             <div className="folder-grid file-folder-grid">
-              {folders.map((folder) => {
+              {loading ? <div className="empty-table loading-message"><LoadingSpinner/>Se încarcă dosarele…</div> : folders.map((folder) => {
                 const count = files.filter((file) => !file.deleted && file.folder === folder).length
                 return (
                   <button className="folder-card" key={folder} onClick={() => { setSelectedFolder(folder); setFolderView(false) }}>
@@ -2094,30 +2287,51 @@ function FileManager({ user }: { user: User }) {
             </div>
           ) : (
           <div className="file-list">
-            {visibleFiles.map((file) => <article className="file-row" key={file.id}><div className="file-icon"><FileText size={20}/></div><div className="file-info"><strong>{file.name}</strong><span>{file.owner} • {file.sector} • {formatSize(file.size)}</span></div><div className="row-actions">{activeView === 'trash' ? <>{(user.role === 'SUPER_ADMIN' || file.owner === user.name) && <button className="secondary-button" onClick={() => void restoreFile(file)}>Restaurează</button>}{user.role === 'SUPER_ADMIN' && <button className="icon-button" aria-label="Ștergere definitivă" onClick={() => void deleteForever(file)}><Trash2 size={15}/></button>}</> : <><button className="icon-button" aria-label="Vizualizare și descărcare" onClick={() => downloadFile(file)}><Download size={15}/></button><button className="icon-button" aria-label="Ștergere" onClick={() => void moveToTrash(file)}><Trash2 size={15}/></button></>}</div></article>)}
-            {visibleFiles.length === 0 && <div className="empty-table">{activeView === 'trash' ? 'Coșul de gunoi este gol.' : 'Nu există fișiere în acest dosar.'}</div>}
+            {loading
+              ? <div className="empty-table loading-message"><LoadingSpinner/>Se încarcă fișierele…</div>
+              : visibleFiles.map((file) => <article className="file-row" key={file.id}><div className="file-icon"><FileText size={20}/></div><div className="file-info"><strong>{file.name}</strong><span>{file.owner} • {file.sector} • {formatSize(file.size)}</span></div><div className="row-actions">{activeView === 'trash' ? <>{(user.role === 'SUPER_ADMIN' || file.owner === user.name) && <button className="secondary-button" onClick={() => void restoreFile(file)}>Restaurează</button>}{user.role === 'SUPER_ADMIN' && <button className="icon-button" aria-label="Ștergere definitivă" onClick={() => void deleteForever(file)}><Trash2 size={15}/></button>}</> : <><button className="icon-button" aria-label="Vizualizare și descărcare" onClick={() => downloadFile(file)}><Download size={15}/></button><button className="icon-button" aria-label="Ștergere" onClick={() => void moveToTrash(file)}><Trash2 size={15}/></button></>}</div></article>)}
+            {!loading && visibleFiles.length === 0 && <div className="empty-table">{activeView === 'trash' ? 'Coșul de gunoi este gol.' : 'Nu există fișiere în acest dosar.'}</div>}
           </div>
           )}
         </div>
       </section>
       {uploadOpen && (
-        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setUploadOpen(false) }}>
+        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (!uploading && event.target === event.currentTarget) setUploadOpen(false) }}>
           <section className="modal-card" role="dialog" aria-modal="true">
-            <div className="modal-heading"><div><span className="eyebrow">DOCUMENT NOU</span><h2>Încărcare fișier</h2></div><button className="icon-button" onClick={() => setUploadOpen(false)}><X size={18}/></button></div>
+            <div className="modal-heading"><div><span className="eyebrow">DOCUMENT NOU</span><h2>Încărcare fișier</h2></div><button className="icon-button" disabled={uploading} onClick={() => setUploadOpen(false)}><X size={18}/></button></div>
             <form className="record-form" onSubmit={uploadFile}>
-              <label><span>Dosar</span><select value={selectedFolder} onChange={(event) => setSelectedFolder(event.target.value)}>{folders.map((folder) => <option key={folder}>{folder}</option>)}</select></label>
-              <label><span>Tip încărcare</span><select value={uploadMode} onChange={(event) => { setUploadMode(event.target.value as 'files' | 'folder'); setSelectedFiles([]) }}><option value="files">Fișiere individuale</option><option value="folder">Toată mapa din Windows</option></select></label>
-              {uploadMode === 'files' ? (
-                <label><span>Fișiere</span><input type="file" multiple onChange={(event) => setSelectedFiles(Array.from(event.target.files || []))} required/></label>
-              ) : (
-                <label><span>Mapă</span><input type="file" multiple webkitdirectory="" onChange={(event) => setSelectedFiles(Array.from(event.target.files || []))} required/></label>
-              )}
+              <label><span>Dosar</span><select value={selectedFolder} disabled={uploading} onChange={(event) => setSelectedFolder(event.target.value)}>{folders.map((folder) => <option key={folder}>{folder}</option>)}</select></label>
+              <label><span>Tip încărcare</span><select value={uploadMode} disabled={uploading} onChange={(event) => { setUploadMode(event.target.value as 'files' | 'folder'); setSelectedFiles([]); setUploadError('') }}><option value="files">Fișiere individuale</option><option value="folder">Toată mapa din Windows</option></select></label>
+              <div className="file-upload-field">
+                <span>{uploadMode === 'folder' ? 'Mapă' : 'Fișiere'}</span>
+                <FilePicker
+                  key={uploadMode}
+                  id={`document-upload-files-${uploadMode}`}
+                  multiple
+                  directory={uploadMode === 'folder'}
+                  fileName={selectedFiles.length ? `${selectedFiles.length} ${selectedFiles.length === 1 ? 'fișier selectat' : 'fișiere selectate'}` : 'Niciun fișier selectat'}
+                  hint={uploadMode === 'folder' ? 'Alegeți mapa; fișierele din ea se vor încărca.' : 'Selectați unul sau mai multe fișiere · maximum 100 MB fiecare'}
+                  buttonText={uploadMode === 'folder' ? 'Alege mapa' : 'Alege fișiere'}
+                  disabled={uploading}
+                  onChange={(event) => {
+                    setSelectedFiles(Array.from(event.currentTarget.files || []))
+                    setUploadError('')
+                    event.currentTarget.value = ''
+                  }}
+                />
+              </div>
+              {selectedFiles.length > 0 && <div className="selected-files-list">{selectedFiles.slice(0, 3).map((file) => <span key={`${file.name}-${file.lastModified}`}>{file.webkitRelativePath || file.name}</span>)}{selectedFiles.length > 3 && <span>și încă {selectedFiles.length - 3} fișiere</span>}</div>}
+              {uploadError && <div className="form-error form-wide" role="alert">{uploadError}</div>}
+              {uploading && <div className="upload-progress-wrap" role="status" aria-live="polite">
+                <span><LoadingSpinner/>Se încarcă fișierul {Math.min(uploadProgress + 1, selectedFiles.length)} din {selectedFiles.length}…</span>
+                <progress className="upload-progress" value={uploadProgress} max={selectedFiles.length}/>
+              </div>}
               {user.role === 'SUPER_ADMIN' && <>
-                <label><span>Partajare</span><select value={shareMode} onChange={(event) => setShareMode(event.target.value as 'none' | 'sector' | 'users')}><option value="none">Privat</option><option value="sector">Sector întreg</option><option value="users">Utilizatori specifici</option></select></label>
+                <label><span>Partajare</span><select value={shareMode} disabled={uploading} onChange={(event) => setShareMode(event.target.value as 'none' | 'sector' | 'users')}><option value="none">Privat</option><option value="sector">Sector întreg</option><option value="users">Utilizatori specifici</option></select></label>
                 {shareMode === 'sector' && <label><span>Sectoarele</span><div className="sector-checks">{['Sector 1','Sector 2','Sector 3','Sector 4'].map((sector) => <label key={sector}><input type="checkbox" checked={sharedWith.includes(sector)} onChange={(event) => setSharedWith((current) => event.target.checked ? [...current, sector] : current.filter((item) => item !== sector))}/>{sector}</label>)}</div></label>}
                 {shareMode === 'users' && <label><span>Utilizatorii</span><div className="sector-checks">{availableUsers.map((managedUser) => <label key={managedUser.name}><input type="checkbox" checked={sharedUsers.includes(managedUser.name)} onChange={(event) => setSharedUsers((current) => event.target.checked ? [...current, managedUser.name] : current.filter((item) => item !== managedUser.name))}/>{managedUser.name}</label>)}</div></label>}
               </>}
-              <div className="modal-actions"><button type="button" className="secondary-button" onClick={() => setUploadOpen(false)}>Anulează</button><button type="submit" className="primary-button">Încarcă</button></div>
+              <div className="modal-actions"><button type="button" className="secondary-button" disabled={uploading} onClick={() => setUploadOpen(false)}>Anulează</button><button type="submit" className="primary-button" disabled={uploading || selectedFiles.length === 0}>{uploading ? <><LoadingSpinner/>Se încarcă…</> : 'Încarcă'}</button></div>
             </form>
           </section>
         </div>
@@ -2146,7 +2360,7 @@ function UserManagement({ user }: { user: User }) {
   const [error, setError] = useState('')
 
   const loadUsers = useCallback(async () => {
-    const response = await fetch(apiUrl('/api/users'), { headers: sessionHeaders(user) })
+    const response = await apiFetch(apiUrl('/api/users'), { headers: sessionHeaders(user) })
     if (!response.ok) {
       setError((await response.json()).error || 'Utilizatorii nu au putut fi încărcați.')
       return
@@ -2168,7 +2382,7 @@ function UserManagement({ user }: { user: User }) {
       sector: role === 'SUPER_ADMIN' ? 'Toate sectoarele' : String(form.get('sector') || 'Sector 1'),
       status: String(form.get('status') || 'Activ') as ManagedUser['status'],
     }
-    const response = await fetch(editing ? apiUrl(`/api/users/${editing.id}`) : apiUrl('/api/users'), {
+    const response = await apiFetch(editing ? apiUrl(`/api/users/${editing.id}`) : apiUrl('/api/users'), {
       method: editing ? 'PUT' : 'POST',
       headers: sessionHeaders(user, true),
       body: JSON.stringify(payload),
@@ -2185,7 +2399,7 @@ function UserManagement({ user }: { user: User }) {
 
   async function deleteUser(managedUser: ManagedUser) {
     if (!window.confirm(`Ștergeți utilizatorul ${managedUser.name}?`)) return
-    const response = await fetch(apiUrl(`/api/users/${managedUser.id}`), {
+    const response = await apiFetch(apiUrl(`/api/users/${managedUser.id}`), {
       method: 'DELETE',
       headers: sessionHeaders(user),
     })
@@ -2230,6 +2444,7 @@ function UserManagement({ user }: { user: User }) {
 }
 
 export default function App() {
+  const apiRequestCount = useApiRequestCount()
   const [user, setUser] = useState<User | null>(() => {
     const savedSession = sessionStorage.getItem('authSession')
     if (!savedSession) return null
@@ -2248,7 +2463,7 @@ export default function App() {
 
   useEffect(() => {
     let active = true
-    fetch(apiUrl('/api/app-config'))
+    apiFetch(apiUrl('/api/app-config'))
       .then(async (response) => {
         if (!response.ok) throw new Error('Denumirea aplicației și sigla nu au putut fi încărcate.')
         return await response.json() as Branding
@@ -2287,8 +2502,12 @@ export default function App() {
     setBranding(next)
     setBrandingError('')
   }
-  return <BrowserRouter>{user
-    ? <Shell user={user} onLogout={logout} branding={branding} brandingError={brandingError} onBrandingChange={updateBranding}/>
-    : <Routes><Route path="*" element={<Login onLogin={login} branding={branding} brandingError={brandingError}/>} /></Routes>}
-  </BrowserRouter>
+  return (
+    <BrowserRouter>
+      {apiRequestCount > 0 && <div className="global-loading" role="status" aria-live="polite"><LoadingSpinner/> Se încarcă informațiile…</div>}
+      {user
+        ? <Shell user={user} onLogout={logout} branding={branding} brandingError={brandingError} onBrandingChange={updateBranding}/>
+        : <Routes><Route path="*" element={<Login onLogin={login} branding={branding} brandingError={brandingError}/>} /></Routes>}
+    </BrowserRouter>
+  )
 }
