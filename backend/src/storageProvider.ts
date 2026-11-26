@@ -25,6 +25,14 @@ export class MemoryFileStorage implements GoogleDriveStorage {
     return new Uint8Array(content)
   }
 
+  async replace(fileId: string, file: StoredFile, content: Uint8Array): Promise<StoredFile> {
+    if (file.size > MAX_STORED_FILE_SIZE) throw new Error('File exceeds the 100 MB size limit')
+    if (file.size !== content.byteLength) throw new Error('File size does not match uploaded content')
+    if (!this.values.has(fileId)) throw new Error(`Stored file ${fileId} was not found`)
+    this.values.set(fileId, new Uint8Array(content))
+    return { ...file, storageId: fileId }
+  }
+
   async remove(fileId: string): Promise<boolean> {
     return this.values.delete(fileId)
   }

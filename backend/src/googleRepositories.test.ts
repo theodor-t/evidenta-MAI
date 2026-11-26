@@ -64,6 +64,10 @@ test('Google Drive repository uploads, downloads, and removes file content', asy
         uploadedBytes = new Uint8Array(init.body as Uint8Array)
         return jsonResponse({ id: 'drive-file-1' })
       }
+      if (url.includes('/upload/drive/v3/files/drive-file-1?uploadType=media') && init.method === 'PATCH') {
+        uploadedBytes = new Uint8Array(init.body as Uint8Array)
+        return jsonResponse({ id: 'drive-file-1' })
+      }
       if (url.includes('/drive/v3/files/drive-file-1?alt=media')) {
         return new Response(uploadedBytes)
       }
@@ -86,6 +90,9 @@ test('Google Drive repository uploads, downloads, and removes file content', asy
 
   assert.equal(uploaded.storageId, 'drive-file-1')
   assert.deepEqual(await storage.download('drive-file-1'), content)
+  const replacement = new Uint8Array([9, 8, 7])
+  assert.equal((await storage.replace('drive-file-1', { ...uploaded, size: replacement.byteLength }, replacement)).storageId, 'drive-file-1')
+  assert.deepEqual(await storage.download('drive-file-1'), replacement)
   assert.equal(await storage.remove('drive-file-1'), true)
 })
 

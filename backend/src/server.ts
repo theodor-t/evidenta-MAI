@@ -11,11 +11,15 @@ import { createSessionToken } from './sessionAuth.js'
 import { decryptPassword, encryptPassword, parseVaultEncryptionKey } from './vaultCrypto.js'
 import { noteImageDataSchema } from './noteImageValidation.js'
 import { websiteUrlSchema } from './vaultValidation.js'
+import { AppPersistence, type StateCollection } from './appPersistence.js'
+import { createStorageProviderFromEnvironment } from './storageProvider.js'
 import type { AuthenticatedUser } from './types.js'
 
 dotenv.config()
 
 const app = express()
+let statePersistence: AppPersistence | null = null
+let persistenceQueue: Promise<void> = Promise.resolve()
 app.set('trust proxy', process.env.TRUST_PROXY === 'true')
 app.use(cors({
   origin: (origin, callback) => {
@@ -31,6 +35,36 @@ app.use((req, res, next) => {
     return
   }
   standardJsonParser(req, res, next)
+})
+app.use((req, res, next) => {
+  const sendJson = res.json.bind(res)
+  let persistenceStarted = false
+  res.json = ((body: unknown) => {
+    if (
+      statePersistence &&
+      !persistenceStarted &&
+      ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) &&
+      res.statusCode < 400
+    ) {
+      persistenceStarted = true
+      const current = persistenceQueue.then(() => statePersistence!.flush())
+      persistenceQueue = current.catch(() => undefined)
+      current.then(() => sendJson(body)).catch((error: unknown) => {
+        console.error('Persistent storage write failed:', error instanceof Error ? error.name : 'unknown error')
+        statePersistence!.load().then(() => {
+          res.status(503)
+          sendJson({ error: 'Datele nu au putut fi salvate. Încercați din nou.' })
+        }).catch((reloadError: unknown) => {
+          console.error('Persistent storage recovery failed:', reloadError instanceof Error ? reloadError.name : 'unknown error')
+          res.status(503)
+          sendJson({ error: 'Stocarea nu este disponibilă. Încercați din nou mai târziu.' })
+        })
+      })
+      return res
+    }
+    return sendJson(body)
+  }) as typeof res.json
+  next()
 })
 
 app.get('/api/health', (_req, res) => res.json({ status: 'ok', service: 'IGP API', version: '0.1.0' }))
@@ -51,7 +85,7 @@ interface AuditEntry {
   ip: string
 }
 
-const auditEntries: AuditEntry[] = [
+const auditEntries: AuditEntry[] = process.env.NODE_ENV === 'production' ? [] : [
   { id: 'LOG-001', date: new Date().toISOString(), user: 'Ana Rusu', role: 'SUPER_ADMIN', action: 'Autentificare', module: 'Securitate', details: 'Autentificare reușită', ip: '127.0.0.1' },
   { id: 'LOG-002', date: new Date(Date.now() - 18 * 60 * 1000).toISOString(), user: 'Victor Moraru', role: 'SECTOR_CHIEF', action: 'Creare', module: 'Aduceri silite', details: 'Înregistrare AS-002 adăugată', ip: '127.0.0.1' },
 ]
@@ -181,7 +215,7 @@ interface ModuleRecord {
   deletedBy?: string
 }
 
-const records: ModuleRecord[] = [
+const records: ModuleRecord[] = process.env.NODE_ENV === 'production' ? [] : [
   { id: 'AS-001', type: 'aduceri', title: 'Popescu Vasile', number: '8824', location: 'Municipiul Chișinău', registrationDate: '2026-08-21', date: '2026-11-24', sector: 'Sector 2', owner: 'Ilie Munteanu', status: 'ACTIV' },
   { id: 'AS-002', type: 'aduceri', title: 'Constantin Marin', number: '8825', location: 'Bălți', registrationDate: '2026-08-21', date: '2026-11-22', sector: 'Sector 1', owner: 'Victor Moraru', status: 'ACTIV' },
   { id: 'PV-001', type: 'procese', title: 'Proces verbal', number: 'DCA-2026-0145', category: 'DCA', documentType: 'ONLINE', date: '2026-11-25', sector: 'Sector 3', owner: 'Ana Rusu', status: 'ACTIV' },
@@ -1373,7 +1407,74 @@ app.get('/api/statistics', requireAuth, (req: AuthRequest, res) => {
   })
 })
 
+function defineStateCollection<T extends { id: string }>(
+  name: string,
+  read: () => T[],
+  replace: (values: T[]) => void,
+): StateCollection {
+  return {
+    name,
+    read: () => structuredClone(read()) as unknown as Array<Record<string, unknown> & { id: string }>,
+    replace: (values) => replace(structuredClone(values) as unknown as T[]),
+  }
+}
+
+if (process.env.NODE_ENV === 'production' && process.env.STORAGE_PROVIDER !== 'google') {
+  throw new Error('Production requires STORAGE_PROVIDER=google; in-memory storage is not durable')
+}
+
+if (process.env.STORAGE_PROVIDER === 'google') {
+  const provider = createStorageProviderFromEnvironment()
+  const collections: StateCollection[] = [
+    defineStateCollection('records', () => records, (values) => records.splice(0, records.length, ...values)),
+    defineStateCollection('audit', () => auditEntries, (values) => auditEntries.splice(0, auditEntries.length, ...values)),
+    defineStateCollection('users', () => managedUsers, (values) => managedUsers.splice(0, managedUsers.length, ...values)),
+    defineStateCollection('issues', () => issueReports, (values) => issueReports.splice(0, issueReports.length, ...values)),
+    defineStateCollection('notes', () => personalNotes, (values) => personalNotes.splice(0, personalNotes.length, ...values)),
+    defineStateCollection('vault', () => vaultEntries, (values) => vaultEntries.splice(0, vaultEntries.length, ...values)),
+    defineStateCollection('notifications', () => notifications, (values) => notifications.splice(0, notifications.length, ...values)),
+    defineStateCollection('files', () => managedFiles, (values) => managedFiles.splice(0, managedFiles.length, ...values)),
+    defineStateCollection('profile_images', () => [...profileImages].map(([id, imageData]) => ({ id, imageData })), (values) => {
+      profileImages.clear()
+      values.forEach((value) => profileImages.set(value.id, value.imageData))
+    }),
+    defineStateCollection('presence', () => [...presenceLastSeen].map(([id, lastSeen]) => ({ id, lastSeen })), (values) => {
+      presenceLastSeen.clear()
+      values.forEach((value) => presenceLastSeen.set(value.id, value.lastSeen))
+    }),
+    defineStateCollection('folders', () => managedFolders.map((name) => ({ id: name, name })), (values) => managedFolders.splice(0, managedFolders.length, ...values.map((value) => value.name))),
+    defineStateCollection('settings', () => [{ id: 'settings', ...appSettings, sectors: configuredSectors, permissions: getPermissionMatrix() }], (values) => {
+      const settings = values[0]
+      if (!settings) return
+      appSettings.appName = String(settings.appName)
+      appSettings.logoUrl = String(settings.logoUrl || '')
+      setPermissionMatrix(settings.permissions as ReturnType<typeof getPermissionMatrix>)
+    }),
+    defineStateCollection('counters', () => [{
+      id: 'counters',
+      recordIdCounters,
+      nextManagedUserId,
+      nextNotificationId,
+      nextManagedFileId,
+    }], (values) => {
+      const counters = values[0]
+      if (!counters) return
+      Object.assign(recordIdCounters, counters.recordIdCounters)
+      nextManagedUserId = Number(counters.nextManagedUserId)
+      nextNotificationId = Number(counters.nextNotificationId)
+      nextManagedFileId = Number(counters.nextManagedFileId)
+    }),
+  ]
+  statePersistence = new AppPersistence(collections, (name) => provider.repository(name), provider.files)
+  const initialized = await statePersistence.load()
+  if (!initialized) await statePersistence.flush()
+}
+
 app.use(errorHandler)
 
-const port = Number(process.env.PORT || 3001)
-app.listen(port, () => console.log(`API pornit pe portul ${port}`))
+if (!process.env.VERCEL) {
+  const port = Number(process.env.PORT || 3001)
+  app.listen(port, () => console.log(`API pornit pe portul ${port}`))
+}
+
+export default app

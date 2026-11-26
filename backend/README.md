@@ -1,10 +1,17 @@
 # Backend storage adapters
 
-The backend contains a memory provider for development and Google Sheets/Drive
-adapters for server-side storage. The Sheets adapter appends versioned
-`UPSERT`/`DELETE` events to the configured tab and reconstructs the latest
-state when a collection is read. File bytes are handled by the Drive adapter;
-large file contents must not be stored in Sheets.
+The backend uses memory storage for local development and Google Sheets/Drive
+for production. API state collections are loaded from Sheets at startup and
+changes are written before successful mutation responses are returned. The
+Sheets adapter appends versioned `UPSERT`/`DELETE` events. Image and document
+data URLs are extracted to Drive; Sheets stores their Drive references.
+
+Set `STORAGE_PROVIDER=google` in production. The API intentionally refuses to
+start in production with memory storage, because serverless memory is temporary.
+Configure `GOOGLE_SHEETS_SPREADSHEET_ID`, `GOOGLE_SHEETS_TAB`,
+`GOOGLE_DRIVE_FOLDER_ID`, `GOOGLE_SERVICE_ACCOUNT_EMAIL`, and
+`GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY`. Enable Sheets API and Drive API, and share
+the spreadsheet and folder with the service account as an editor.
 
 To prepare Google access, create a service account, share the target spreadsheet
 and Drive folder with its email, and set the service-account key only in the
@@ -28,21 +35,27 @@ When no JWT secret is configured, local memory mode uses a process-only random
 secret; tokens become invalid after a backend restart. Production and Google
 mode require an explicit configured JWT secret.
 
-**The Express routes have not yet been migrated to these providers.** The
-running application still stores records, users, announcements, personal
-notes, password entries, profile images, presence timestamps, issue reports,
-and file metadata in process memory; this data is lost when the process
-restarts. Setting `STORAGE_PROVIDER=google` alone does not make the API
-persistent.
-
 All protected API routes require a signed bearer token. Role and account status
 are re-read from the active user record for every request; mock role headers
-are ignored. Production no longer seeds the built-in development accounts.
-Configure `BOOTSTRAP_ADMIN_LOGIN` and a unique
-`BOOTSTRAP_ADMIN_PASSWORD` of at least 16 characters using a deployment secret
-manager before starting the server. This bootstrap user is still held in
-memory, so production deployment is not ready for persistent use until the API
-routes are migrated to a durable provider.
+are ignored. Production no longer seeds development accounts. On the first
+production start, configure `BOOTSTRAP_ADMIN_LOGIN` and a unique
+`BOOTSTRAP_ADMIN_PASSWORD` of at least 16 characters; the initial administrator
+is then persisted with the rest of the application state.
+
+For Vercel, create a backend project with the `backend` directory as its root.
+The Express function is exposed through `api/index.ts`; the rewrite in
+`vercel.json` forwards requests to it. Set `CORS_ORIGIN` to the deployed
+frontend origin. Deploy the frontend as a separate project rooted at
+`frontend` and set `VITE_API_BASE_URL` to the backend deployment URL. Set
+`JWT_SECRET`, `VAULT_ENCRYPTION_KEY`, and the bootstrap administrator values
+only in Vercel's backend environment settings; set `VITE_API_BASE_URL` only in
+the frontend project.
+
+Sheets and Drive do not provide database transactions or cross-instance
+locking. The application persists state before acknowledging mutations, but
+simultaneous writes from separate Vercel instances can conflict. This storage
+choice is appropriate only while traffic and concurrent edits are low; use a
+transactional database before relying on high-concurrency writes.
 
 Note images and issue screenshots are limited to PNG, JPG, or WebP files up to
 5 MB. General document uploads are validated on the server and limited to

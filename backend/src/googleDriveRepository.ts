@@ -12,6 +12,7 @@ export interface StoredFile {
 
 export interface GoogleDriveStorage {
   upload(file: StoredFile, content: Uint8Array): Promise<StoredFile>
+  replace(fileId: string, file: StoredFile, content: Uint8Array): Promise<StoredFile>
   download(fileId: string): Promise<Uint8Array>
   remove(fileId: string): Promise<boolean>
 }
@@ -79,6 +80,28 @@ export class GoogleDriveRepository implements GoogleDriveStorage {
     )
     if (!response.ok) throw await googleApiError(response, 'Google Drive file download')
     return new Uint8Array(await response.arrayBuffer())
+  }
+
+  async replace(fileId: string, file: StoredFile, content: Uint8Array): Promise<StoredFile> {
+    if (!fileId.trim() || !file.name.trim() || !file.mimeType.trim()) {
+      throw new Error('File ID, name, and MIME type are required')
+    }
+    if (file.size > MAX_STORED_FILE_SIZE) throw new Error('File exceeds the 100 MB size limit')
+    if (content.byteLength !== file.size) throw new Error('File size does not match uploaded content')
+
+    const response = await this.client.request(
+      `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(fileId)}?uploadType=media&supportsAllDrives=true`,
+      {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': file.mimeType,
+          'Content-Length': String(file.size),
+        },
+        body: new Uint8Array(content),
+      },
+    )
+    if (!response.ok) throw await googleApiError(response, 'Google Drive file update')
+    return { ...file, storageId: fileId }
   }
 
   async remove(fileId: string): Promise<boolean> {
