@@ -38,8 +38,8 @@ mode require an explicit configured JWT secret.
 All protected API routes require a signed bearer token. Role and account status
 are re-read from the active user record for every request; mock role headers
 are ignored. Production no longer seeds development accounts. On the first
-production start, configure `BOOTSTRAP_ADMIN_LOGIN` and a unique
-`BOOTSTRAP_ADMIN_PASSWORD` of at least 16 characters; the initial administrator
+production start, configure `BOOTSTRAP_ADMIN_LOGIN` and a non-empty, unique
+`BOOTSTRAP_ADMIN_PASSWORD`; the initial administrator
 is then persisted with the rest of the application state.
 
 For Vercel, create a backend project with the `backend` directory as its root.

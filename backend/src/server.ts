@@ -427,8 +427,8 @@ interface ManagedUserInput extends Partial<ManagedUser> {
 
 const bootstrapAdminLogin = process.env.BOOTSTRAP_ADMIN_LOGIN?.trim()
 const bootstrapAdminPassword = process.env.BOOTSTRAP_ADMIN_PASSWORD
-if (process.env.NODE_ENV === 'production' && (!bootstrapAdminLogin || !bootstrapAdminPassword || bootstrapAdminPassword.length < 16)) {
-  throw new Error('Production requires BOOTSTRAP_ADMIN_LOGIN and a BOOTSTRAP_ADMIN_PASSWORD of at least 16 characters')
+if (process.env.NODE_ENV === 'production' && (!bootstrapAdminLogin || !bootstrapAdminPassword)) {
+  throw new Error('Production requires a non-empty BOOTSTRAP_ADMIN_LOGIN and BOOTSTRAP_ADMIN_PASSWORD')
 }
 
 const managedUsers: ManagedUser[] = process.env.NODE_ENV === 'production'
