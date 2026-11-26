@@ -1,22 +1,44 @@
-import express from 'express'
+import express, { type NextFunction } from 'express'
 import cors from 'cors'
 import dotenv from 'dotenv'
 import bcrypt from 'bcryptjs'
-import { errorHandler, requireAuth, type AuthRequest } from './middleware.js'
-import { can, canAccessSector } from './permissions.js'
+import { randomUUID } from 'node:crypto'
+import { z } from 'zod'
+import { errorHandler, requireSessionAuth, type AuthRequest } from './middleware.js'
+import { issueCreateSchema, issueUpdateSchema } from './issueValidation.js'
+import { can, canAccessSector, getPermissionMatrix, setPermissionMatrix } from './permissions.js'
+import { createSessionToken } from './sessionAuth.js'
+import { decryptPassword, encryptPassword, parseVaultEncryptionKey } from './vaultCrypto.js'
+import { noteImageDataSchema } from './noteImageValidation.js'
+import { websiteUrlSchema } from './vaultValidation.js'
+import type { AuthenticatedUser } from './types.js'
 
 dotenv.config()
 
 const app = express()
+app.set('trust proxy', process.env.TRUST_PROXY === 'true')
 app.use(cors({
   origin: (origin, callback) => {
     const allowed = ['http://localhost:5173', 'http://127.0.0.1:5173', process.env.CORS_ORIGIN].filter(Boolean)
     callback(null, !origin || allowed.includes(origin))
   },
 }))
-app.use(express.json({ limit: '250mb' }))
+const standardJsonParser = express.json({ limit: '8mb' })
+const fileUploadJsonParser = express.json({ limit: '140mb' })
+app.use((req, res, next) => {
+  if (req.method === 'POST' && req.path === '/api/files') {
+    requireAuth(req as AuthRequest, res, () => fileUploadJsonParser(req, res, next))
+    return
+  }
+  standardJsonParser(req, res, next)
+})
 
 app.get('/api/health', (_req, res) => res.json({ status: 'ok', service: 'IGP API', version: '0.1.0' }))
+
+const appSettings = { appName: 'IGP', logoUrl: '' }
+const configuredSectors = ['Sector 1', 'Sector 2', 'Sector 3', 'Sector 4']
+
+app.get('/api/app-config', (_req, res) => res.json(appSettings))
 
 interface AuditEntry {
   id: string
@@ -55,13 +77,76 @@ app.get('/api/audit', requireAuth, (req: AuthRequest, res) => {
   res.json(auditEntries)
 })
 
+const permissionFlagsSchema = z.object({
+  create: z.boolean(),
+  read: z.boolean(),
+  update: z.boolean(),
+  delete: z.boolean(),
+  manage: z.boolean(),
+})
+
+const settingsSchema = z.object({
+  appName: z.string().trim().min(1).max(80),
+  logoUrl: z.string().max(2_800_000).refine(
+    (value) => value === '' || /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(value),
+    'Logo-ul trebuie să fie o imagine PNG, JPG sau WebP validă',
+  ),
+  permissions: z.object({
+    SECTOR_CHIEF: z.object({
+      records: permissionFlagsSchema,
+      files: permissionFlagsSchema,
+      statistics: permissionFlagsSchema,
+    }),
+    USER: z.object({
+      records: permissionFlagsSchema,
+      files: permissionFlagsSchema,
+      statistics: permissionFlagsSchema,
+    }),
+  }),
+})
+
+app.get('/api/settings', requireAuth, (req: AuthRequest, res) => {
+  if (!req.user || req.user.role !== 'SUPER_ADMIN') {
+    res.status(403).json({ error: 'Doar administratorul poate modifica setările' })
+    return
+  }
+  res.json({ ...appSettings, sectors: configuredSectors, permissions: getPermissionMatrix() })
+})
+
+app.put('/api/settings', requireAuth, (req: AuthRequest, res) => {
+  if (!req.user || req.user.role !== 'SUPER_ADMIN') {
+    res.status(403).json({ error: 'Doar administratorul poate modifica setările' })
+    return
+  }
+  const parsed = settingsSchema.safeParse(req.body)
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Setările nu sunt valide' })
+    return
+  }
+  appSettings.appName = parsed.data.appName
+  appSettings.logoUrl = parsed.data.logoUrl
+  setPermissionMatrix(parsed.data.permissions)
+  addAudit(req, 'Modificare', 'Setări', 'Setările aplicației și permisiunile pe roluri au fost actualizate')
+  res.json({ ...appSettings, sectors: configuredSectors, permissions: getPermissionMatrix() })
+})
+
 app.get('/api/dashboard', requireAuth, (req: AuthRequest, res) => {
   if (!req.user || !can(req.user, 'statistics', 'read')) {
     res.status(403).json({ error: 'Acces interzis' })
     return
   }
+  const scopedRecords = records.filter((record) => !record.deleted && scopeRecord(req, record))
+  const scopedFiles = can(req.user, 'files', 'read')
+    ? managedFiles.filter((file) => !file.deleted && canAccessFile(req, file))
+    : []
   res.json({
-    totals: { records: 248, aduceriSilite: 86, proceseVerbale: 112, rap: 50, files: 64 },
+    totals: {
+      records: scopedRecords.length,
+      aduceriSilite: scopedRecords.filter((record) => record.type === 'aduceri').length,
+      proceseVerbale: scopedRecords.filter((record) => record.type === 'procese').length,
+      rap: scopedRecords.filter((record) => record.type === 'rap').length,
+      files: scopedFiles.length,
+    },
     sectorScope: req.user.role === 'SUPER_ADMIN' ? ['sector-1', 'sector-2', 'sector-3', 'sector-4'] : req.user.sectorIds,
   })
 })
@@ -91,6 +176,9 @@ interface ModuleRecord {
   sector: string
   owner: string
   status: 'ACTIV' | 'FINISAT' | 'EXPIRAT'
+  deleted?: boolean
+  deletedAt?: string
+  deletedBy?: string
 }
 
 const records: ModuleRecord[] = [
@@ -100,6 +188,33 @@ const records: ModuleRecord[] = [
   { id: 'PV-002', type: 'procese', title: 'Proces verbal', number: 'MAI-2026-0088', category: 'MAI', documentType: 'FIZIC', date: '2026-11-21', sector: 'Sector 2', owner: 'Ilie Munteanu', status: 'ACTIV' },
   { id: 'RAP-001', type: 'rap', title: 'Raport operativ', number: 'RAP-2026-0031', materialNumber: 'R-2-2026-0045', date: '2026-11-26', sector: 'Sector 1', owner: 'Victor Moraru', status: 'ACTIV' },
 ]
+
+const recordIdCounters: Record<RecordType, number> = {
+  aduceri: records.filter((record) => record.type === 'aduceri').reduce((max, record) => Math.max(max, Number(record.id.replace('AS-', '')) || 0), 0),
+  procese: records.filter((record) => record.type === 'procese').reduce((max, record) => Math.max(max, Number(record.id.replace('PV-', '')) || 0), 0),
+  rap: records.filter((record) => record.type === 'rap').reduce((max, record) => Math.max(max, Number(record.id.replace('RAP-', '')) || 0), 0),
+}
+
+const dateOnlySchema = z.string()
+  .regex(/^\d{4}-\d{2}-\d{2}$/)
+  .refine((value) => !Number.isNaN(Date.parse(`${value}T00:00:00`)) && new Date(`${value}T00:00:00`).toISOString().slice(0, 10) === value)
+
+const recordInputSchema = z.object({
+  title: z.string().trim().max(200).optional(),
+  number: z.string().trim().max(100).optional(),
+  materialNumber: z.string().trim().max(100).optional(),
+  category: z.enum(['MAI', 'DAC', 'DCA']).optional(),
+  documentType: z.enum(['ONLINE', 'FIZIC']).optional(),
+  date: dateOnlySchema.optional(),
+  registrationDate: dateOnlySchema.optional(),
+  location: z.string().trim().max(300).optional(),
+  sector: z.string().trim().max(100).optional(),
+  status: z.enum(['ACTIV', 'FINISAT']).optional(),
+}).strict()
+
+function isRecordType(value: string): value is RecordType {
+  return value === 'aduceri' || value === 'procese' || value === 'rap'
+}
 
 function scopeRecord(req: AuthRequest, record: ModuleRecord): boolean {
   if (!req.user) return false
@@ -130,23 +245,36 @@ function assignedSector(req: AuthRequest, requestedSector?: string): string {
 }
 
 app.get('/api/records/:type', requireAuth, (req: AuthRequest, res) => {
-  const type = req.params.type as RecordType
-  if (!['aduceri', 'procese', 'rap'].includes(type)) {
+  const type = Array.isArray(req.params.type) ? req.params.type[0] : req.params.type
+  if (!isRecordType(type)) {
     res.status(400).json({ error: 'Tip de înregistrare nevalid' })
     return
   }
+  if (!req.user || !can(req.user, 'records', 'read')) {
+    res.status(403).json({ error: 'Nu aveți permisiunea de vizualizare a înregistrărilor' })
+    return
+  }
   res.json(records
-    .filter((record) => record.type === type && scopeRecord(req, record))
+    .filter((record) => record.type === type && !record.deleted && scopeRecord(req, record))
     .map(withEffectiveStatus))
 })
 
 app.post('/api/records/:type', requireAuth, (req: AuthRequest, res) => {
-  const type = req.params.type as RecordType
+  const type = Array.isArray(req.params.type) ? req.params.type[0] : req.params.type
+  if (!isRecordType(type)) {
+    res.status(400).json({ error: 'Tip de înregistrare nevalid' })
+    return
+  }
   if (!req.user || !can(req.user, 'records', 'create')) {
     res.status(403).json({ error: 'Nu aveți permisiunea de creare' })
     return
   }
-  const body = req.body as Partial<ModuleRecord>
+  const parsed = recordInputSchema.safeParse(req.body)
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Datele înregistrării nu sunt valide' })
+    return
+  }
+  const body = parsed.data
   if (!body.date) {
     res.status(400).json({ error: 'Data este obligatorie' })
     return
@@ -168,7 +296,7 @@ app.post('/api/records/:type', requireAuth, (req: AuthRequest, res) => {
     return
   }
   const prefix = type === 'aduceri' ? 'AS' : type === 'procese' ? 'PV' : 'RAP'
-  const nextNumber = records.filter((record) => record.type === type).length + 1
+  const nextNumber = ++recordIdCounters[type]
   const record: ModuleRecord = {
     id: `${prefix}-${String(nextNumber).padStart(3, '0')}`,
     type,
@@ -190,7 +318,12 @@ app.post('/api/records/:type', requireAuth, (req: AuthRequest, res) => {
 })
 
 app.put('/api/records/:type/:id', requireAuth, (req: AuthRequest, res) => {
-  const record = records.find((item) => item.id === req.params.id && item.type === req.params.type)
+  const type = Array.isArray(req.params.type) ? req.params.type[0] : req.params.type
+  if (!isRecordType(type)) {
+    res.status(400).json({ error: 'Tip de înregistrare nevalid' })
+    return
+  }
+  const record = records.find((item) => item.id === req.params.id && item.type === type)
   if (!record) {
     res.status(404).json({ error: 'Înregistrarea nu a fost găsită' })
     return
@@ -199,7 +332,12 @@ app.put('/api/records/:type/:id', requireAuth, (req: AuthRequest, res) => {
     res.status(403).json({ error: 'Nu aveți permisiunea de modificare' })
     return
   }
-  const body = req.body as Partial<ModuleRecord>
+  const parsed = recordInputSchema.partial().safeParse(req.body)
+  if (!parsed.success || Object.keys(parsed.data || {}).length === 0) {
+    res.status(400).json({ error: 'Datele înregistrării nu sunt valide' })
+    return
+  }
+  const body = parsed.data
   if (body.title !== undefined) record.title = body.title.trim()
   if (body.number !== undefined) record.number = body.number
   if (body.materialNumber !== undefined) record.materialNumber = body.materialNumber.trim()
@@ -218,18 +356,25 @@ app.put('/api/records/:type/:id', requireAuth, (req: AuthRequest, res) => {
 })
 
 app.delete('/api/records/:type/:id', requireAuth, (req: AuthRequest, res) => {
-  const index = records.findIndex((record) => record.id === req.params.id && record.type === req.params.type)
-  if (index < 0) {
+  const type = Array.isArray(req.params.type) ? req.params.type[0] : req.params.type
+  if (!isRecordType(type)) {
+    res.status(400).json({ error: 'Tip de înregistrare nevalid' })
+    return
+  }
+  const record = records.find((item) => item.id === req.params.id && item.type === type && !item.deleted)
+  if (!record) {
     res.status(404).json({ error: 'Înregistrarea nu a fost găsită' })
     return
   }
-  if (!req.user || !scopeRecord(req, records[index]) || !can(req.user, 'records', 'delete')) {
+  if (!req.user || !scopeRecord(req, record) || !can(req.user, 'records', 'delete')) {
     res.status(403).json({ error: 'Nu aveți permisiunea de ștergere' })
     return
   }
-  const [deleted] = records.splice(index, 1)
-  addAudit(req, 'Ștergere', deleted.type === 'aduceri' ? 'Aduceri silite' : deleted.type === 'procese' ? 'Procese verbale' : 'RAP', `Înregistrare ${deleted.id} ștearsă`)
-  res.json(deleted)
+  record.deleted = true
+  record.deletedAt = new Date().toISOString()
+  record.deletedBy = req.user.name
+  addAudit(req, 'Ștergere', record.type === 'aduceri' ? 'Aduceri silite' : record.type === 'procese' ? 'Procese verbale' : 'RAP', `Înregistrare ${record.id} mutată în coșul de gunoi`)
+  res.json(record)
 })
 
 interface ManagedUser {
@@ -246,15 +391,84 @@ interface ManagedUserInput extends Partial<ManagedUser> {
   password?: string
 }
 
-const managedUsers: ManagedUser[] = [
-  { id: 'USR-001', name: 'Ana Rusu', login: 'ana.rusu', role: 'SUPER_ADMIN', sector: 'Toate sectoarele', status: 'Activ', passwordHash: bcrypt.hashSync('Admin2026!', 10) },
-  { id: 'USR-002', name: 'Victor Moraru', login: 'victor.moraru', role: 'SECTOR_CHIEF', sector: 'Sector 1 • Sector 3', status: 'Activ', passwordHash: bcrypt.hashSync('Sef2026!', 10) },
-  { id: 'USR-003', name: 'Ilie Munteanu', login: 'ilie.munteanu', role: 'USER', sector: 'Sector 2', status: 'Activ', passwordHash: bcrypt.hashSync('User2026!', 10) },
-]
+const bootstrapAdminLogin = process.env.BOOTSTRAP_ADMIN_LOGIN?.trim()
+const bootstrapAdminPassword = process.env.BOOTSTRAP_ADMIN_PASSWORD
+if (process.env.NODE_ENV === 'production' && (!bootstrapAdminLogin || !bootstrapAdminPassword || bootstrapAdminPassword.length < 16)) {
+  throw new Error('Production requires BOOTSTRAP_ADMIN_LOGIN and a BOOTSTRAP_ADMIN_PASSWORD of at least 16 characters')
+}
+
+const managedUsers: ManagedUser[] = process.env.NODE_ENV === 'production'
+  ? [{
+      id: 'USR-001',
+      name: process.env.BOOTSTRAP_ADMIN_NAME?.trim() || 'Administrator',
+      login: bootstrapAdminLogin!,
+      role: 'SUPER_ADMIN',
+      sector: 'Toate sectoarele',
+      status: 'Activ',
+      passwordHash: bcrypt.hashSync(bootstrapAdminPassword!, 10),
+    }]
+  : [
+      { id: 'USR-001', name: 'Ana Rusu', login: 'ana.rusu', role: 'SUPER_ADMIN', sector: 'Toate sectoarele', status: 'Activ', passwordHash: bcrypt.hashSync('Admin2026!', 10) },
+      { id: 'USR-002', name: 'Victor Moraru', login: 'victor.moraru', role: 'SECTOR_CHIEF', sector: 'Sector 1 • Sector 3', status: 'Activ', passwordHash: bcrypt.hashSync('Sef2026!', 10) },
+      { id: 'USR-003', name: 'Ilie Munteanu', login: 'ilie.munteanu', role: 'USER', sector: 'Sector 2', status: 'Activ', passwordHash: bcrypt.hashSync('User2026!', 10) },
+    ]
+let nextManagedUserId = managedUsers.length + 1
+const profileImages = new Map<string, string>()
+const presenceLastSeen = new Map<string, string>()
+
+interface IssueReport {
+  id: string
+  ownerId: string
+  ownerName: string
+  title: string
+  description: string
+  screenshotData: string | null
+  status: 'NEW' | 'IN_PROGRESS' | 'REJECTED' | 'FINISHED'
+  response: string
+  createdAt: string
+  updatedAt: string
+}
+
+const issueReports: IssueReport[] = []
 
 function publicUser(user: ManagedUser) {
   const { passwordHash: _passwordHash, ...publicData } = user
   return publicData
+}
+
+function sessionUserFor(managedUser: ManagedUser): AuthenticatedUser {
+  const sectorIds = managedUser.sector
+    .split(/[•,]/)
+    .map((sector) => {
+      const match = /^Sector\s+(\d+)$/i.exec(sector.trim())
+      return match ? `sector-${match[1]}` : ''
+    })
+    .filter(Boolean)
+  return {
+    id: managedUser.id,
+    name: managedUser.name,
+    role: managedUser.role,
+    sectorId: managedUser.role === 'SUPER_ADMIN' ? null : sectorIds[0] || null,
+    sectorIds: managedUser.role === 'SECTOR_CHIEF' ? sectorIds : [],
+  }
+}
+
+function currentSessionUser(req: AuthRequest, res: express.Response): AuthenticatedUser | null {
+  const managedUser = managedUsers.find((item) => item.id === req.user?.id && item.status === 'Activ')
+  if (!managedUser) {
+    res.status(401).json({ error: 'Contul nu mai este activ' })
+    return null
+  }
+  return sessionUserFor(managedUser)
+}
+
+function requireAuth(req: AuthRequest, res: express.Response, next: NextFunction) {
+  requireSessionAuth(req, res, () => {
+    const user = currentSessionUser(req, res)
+    if (!user) return
+    req.user = user
+    next()
+  })
 }
 
 app.get('/api/users', requireAuth, (req: AuthRequest, res) => {
@@ -284,7 +498,7 @@ app.post('/api/users', requireAuth, (req: AuthRequest, res) => {
     return
   }
   const user: ManagedUser = {
-    id: `USR-${String(managedUsers.length + 1).padStart(3, '0')}`,
+    id: `USR-${String(nextManagedUserId++).padStart(3, '0')}`,
     name: body.name.trim(),
     login: body.login.trim(),
     role: body.role || 'USER',
@@ -347,8 +561,57 @@ app.post('/api/auth/login', (req, res) => {
     res.status(401).json({ error: 'Utilizator sau parolă incorectă' })
     return
   }
+  const accessToken = createSessionToken(sessionUserFor(managedUser))
+  if (!accessToken) {
+    res.status(503).json({ error: 'Autentificarea securizată nu este configurată pe server' })
+    return
+  }
   addAudit(undefined, 'Autentificare', 'Securitate', 'Autentificare reușită', managedUser.name, managedUser.role)
-  res.json(publicUser(managedUser))
+  res.json({
+    ...publicUser(managedUser),
+    accessToken,
+  })
+})
+
+app.get('/api/profile/avatar', requireSessionAuth, (req: AuthRequest, res) => {
+  const user = currentSessionUser(req, res)
+  if (!user) return
+  res.json({ imageData: profileImages.get(user.id) || null })
+})
+
+app.put('/api/profile/avatar', requireSessionAuth, (req: AuthRequest, res) => {
+  const user = currentSessionUser(req, res)
+  if (!user) return
+  const parsed = z.object({ imageData: z.string().nullable() }).strict().safeParse(req.body)
+  if (!parsed.success || (parsed.data.imageData !== null && !noteImageDataSchema.safeParse(parsed.data.imageData).success)) {
+    res.status(400).json({ error: 'Imaginea de profil trebuie să fie PNG, JPG sau WebP și să nu depășească 5 MB.' })
+    return
+  }
+  if (parsed.data.imageData === null) profileImages.delete(user.id)
+  else profileImages.set(user.id, parsed.data.imageData)
+  res.json({ imageData: parsed.data.imageData })
+})
+
+app.post('/api/presence/heartbeat', requireSessionAuth, (req: AuthRequest, res) => {
+  const user = currentSessionUser(req, res)
+  if (!user) return
+  presenceLastSeen.set(user.id, new Date().toISOString())
+  const now = Date.now()
+  res.json(managedUsers
+    .filter((managedUser) => managedUser.status === 'Activ' && presenceLastSeen.has(managedUser.id))
+    .map((managedUser) => {
+      const lastSeen = presenceLastSeen.get(managedUser.id)!
+      const age = now - Date.parse(lastSeen)
+      return {
+        id: managedUser.id,
+        name: managedUser.name,
+        role: managedUser.role,
+        lastSeen,
+        online: age <= 90_000,
+      }
+    })
+    .sort((a, b) => b.lastSeen.localeCompare(a.lastSeen))
+    .slice(0, 20))
 })
 
 app.delete('/api/users/:id', requireAuth, (req: AuthRequest, res) => {
@@ -362,8 +625,408 @@ app.delete('/api/users/:id', requireAuth, (req: AuthRequest, res) => {
     return
   }
   const [deleted] = managedUsers.splice(index, 1)
+  profileImages.delete(deleted.id)
+  presenceLastSeen.delete(deleted.id)
   addAudit(req, 'Ștergere', 'Administrare utilizatori', `Utilizatorul ${deleted.name} a fost șters`)
   res.json(deleted)
+})
+
+interface PersonalNote {
+  id: string
+  ownerId: string
+  title: string
+  content: string
+  imageData: string | null
+  pinned: boolean
+  createdAt: string
+  updatedAt: string
+}
+
+const personalNotes: PersonalNote[] = []
+const noteInputSchema = z.object({
+  title: z.string().trim().min(1).max(120),
+  content: z.string().min(1).max(20_000).refine((value) => value.trim().length > 0),
+  imageData: noteImageDataSchema,
+  pinned: z.boolean().optional(),
+}).strict()
+const noteUpdateSchema = noteInputSchema.partial().refine((value) => Object.keys(value).length > 0)
+
+function personalNoteView(note: PersonalNote) {
+  const { ownerId: _ownerId, ...safeNote } = note
+  return safeNote
+}
+
+app.get('/api/notes', requireSessionAuth, (req: AuthRequest, res) => {
+  const user = currentSessionUser(req, res)
+  if (!user) return
+  res.json(personalNotes
+    .filter((note) => note.ownerId === user.id)
+    .map(personalNoteView))
+})
+
+app.post('/api/notes', requireSessionAuth, (req: AuthRequest, res) => {
+  const user = currentSessionUser(req, res)
+  if (!user) return
+  const parsed = noteInputSchema.safeParse(req.body)
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Notița nu este validă' })
+    return
+  }
+  const now = new Date().toISOString()
+  const note: PersonalNote = {
+    id: randomUUID(),
+    ownerId: user.id,
+    title: parsed.data.title,
+    content: parsed.data.content,
+    imageData: parsed.data.imageData ?? null,
+    pinned: parsed.data.pinned || false,
+    createdAt: now,
+    updatedAt: now,
+  }
+  personalNotes.unshift(note)
+  res.status(201).json(personalNoteView(note))
+})
+
+app.put('/api/notes/:id', requireSessionAuth, (req: AuthRequest, res) => {
+  const user = currentSessionUser(req, res)
+  if (!user) return
+  const note = personalNotes.find((item) => item.id === req.params.id && item.ownerId === user.id)
+  if (!note) {
+    res.status(404).json({ error: 'Notița nu a fost găsită' })
+    return
+  }
+  const parsed = noteUpdateSchema.safeParse(req.body)
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Modificările nu sunt valide' })
+    return
+  }
+  Object.assign(note, parsed.data, { updatedAt: new Date().toISOString() })
+  res.json(personalNoteView(note))
+})
+
+app.delete('/api/notes/:id', requireSessionAuth, (req: AuthRequest, res) => {
+  const user = currentSessionUser(req, res)
+  if (!user) return
+  const index = personalNotes.findIndex((item) => item.id === req.params.id && item.ownerId === user.id)
+  if (index < 0) {
+    res.status(404).json({ error: 'Notița nu a fost găsită' })
+    return
+  }
+  personalNotes.splice(index, 1)
+  res.json({ id: req.params.id })
+})
+
+app.get('/api/issues', requireSessionAuth, (req: AuthRequest, res) => {
+  const user = currentSessionUser(req, res)
+  if (!user) return
+  const visibleReports = user.role === 'SUPER_ADMIN'
+    ? issueReports
+    : issueReports.filter((report) => report.ownerId === user.id)
+  res.json(visibleReports.map(({ ownerId: _ownerId, ...report }) => report))
+})
+
+app.post('/api/issues', requireSessionAuth, (req: AuthRequest, res) => {
+  const user = currentSessionUser(req, res)
+  if (!user) return
+  const parsed = issueCreateSchema.safeParse(req.body)
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Raportul nu este valid' })
+    return
+  }
+  const now = new Date().toISOString()
+  const report: IssueReport = {
+    id: randomUUID(),
+    ownerId: user.id,
+    ownerName: user.name,
+    title: parsed.data.title,
+    description: parsed.data.description,
+    screenshotData: parsed.data.screenshotData ?? null,
+    status: 'NEW',
+    response: '',
+    createdAt: now,
+    updatedAt: now,
+  }
+  issueReports.unshift(report)
+  const { ownerId: _ownerId, ...safeReport } = report
+  res.status(201).json(safeReport)
+})
+
+app.put('/api/issues/:id', requireSessionAuth, (req: AuthRequest, res) => {
+  const user = currentSessionUser(req, res)
+  if (!user) return
+  if (user.role !== 'SUPER_ADMIN') {
+    res.status(403).json({ error: 'Doar SUPER_ADMIN poate actualiza rapoartele' })
+    return
+  }
+  const report = issueReports.find((item) => item.id === req.params.id)
+  if (!report) {
+    res.status(404).json({ error: 'Raportul nu a fost găsit' })
+    return
+  }
+  const parsed = issueUpdateSchema.safeParse(req.body)
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Modificările nu sunt valide' })
+    return
+  }
+  if (parsed.data.status !== undefined) report.status = parsed.data.status
+  if (parsed.data.response !== undefined) report.response = parsed.data.response
+  report.updatedAt = new Date().toISOString()
+  const { ownerId: _ownerId, ...safeReport } = report
+  res.json(safeReport)
+})
+
+interface VaultEntry {
+  id: string
+  ownerId: string
+  serviceName: string
+  websiteUrl: string
+  username: string
+  encryptedPassword: string
+  description: string
+  createdAt: string
+  updatedAt: string
+}
+
+const vaultEntries: VaultEntry[] = []
+const vaultCreateSchema = z.object({
+  serviceName: z.string().trim().min(1).max(120),
+  websiteUrl: websiteUrlSchema,
+  username: z.string().trim().min(1).max(200),
+  password: z.string().min(1).max(2048),
+  description: z.string().max(2000).optional(),
+}).strict()
+const vaultUpdateSchema = z.object({
+  serviceName: z.string().trim().min(1).max(120).optional(),
+  websiteUrl: websiteUrlSchema.optional(),
+  username: z.string().trim().min(1).max(200).optional(),
+  password: z.string().min(1).max(2048).optional(),
+  description: z.string().max(2000).optional(),
+}).strict().refine((value) => Object.keys(value).length > 0)
+
+function vaultEntryView(entry: VaultEntry) {
+  const { encryptedPassword: _encryptedPassword, ownerId: _ownerId, ...safeEntry } = entry
+  return safeEntry
+}
+
+function vaultKeyOrRespond(res: express.Response): Buffer | null {
+  const key = parseVaultEncryptionKey(process.env.VAULT_ENCRYPTION_KEY)
+  if (!key) {
+    res.status(503).json({ error: 'Managerul de parole este blocat până la configurarea cheii de criptare pe server' })
+    return null
+  }
+  return key
+}
+
+app.get('/api/vault', requireSessionAuth, (req: AuthRequest, res) => {
+  const user = currentSessionUser(req, res)
+  if (!user || !vaultKeyOrRespond(res)) return
+  res.json(vaultEntries
+    .filter((entry) => entry.ownerId === user.id)
+    .map(vaultEntryView))
+})
+
+app.post('/api/vault', requireSessionAuth, (req: AuthRequest, res) => {
+  const user = currentSessionUser(req, res)
+  if (!user) return
+  const key = vaultKeyOrRespond(res)
+  if (!key) return
+  const parsed = vaultCreateSchema.safeParse(req.body)
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Datele credentialului nu sunt valide' })
+    return
+  }
+  const now = new Date().toISOString()
+  const entry: VaultEntry = {
+    id: randomUUID(),
+    ownerId: user.id,
+    serviceName: parsed.data.serviceName,
+    websiteUrl: parsed.data.websiteUrl,
+    username: parsed.data.username,
+    encryptedPassword: encryptPassword(parsed.data.password, key),
+    description: parsed.data.description || '',
+    createdAt: now,
+    updatedAt: now,
+  }
+  vaultEntries.unshift(entry)
+  res.status(201).json(vaultEntryView(entry))
+})
+
+app.put('/api/vault/:id', requireSessionAuth, (req: AuthRequest, res) => {
+  const user = currentSessionUser(req, res)
+  if (!user) return
+  const key = vaultKeyOrRespond(res)
+  if (!key) return
+  const entry = vaultEntries.find((item) => item.id === req.params.id && item.ownerId === user.id)
+  if (!entry) {
+    res.status(404).json({ error: 'Credentialul nu a fost găsit' })
+    return
+  }
+  const parsed = vaultUpdateSchema.safeParse(req.body)
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Modificările nu sunt valide' })
+    return
+  }
+  const { password, ...metadata } = parsed.data
+  Object.assign(entry, metadata)
+  if (password !== undefined) entry.encryptedPassword = encryptPassword(password, key)
+  entry.updatedAt = new Date().toISOString()
+  res.json(vaultEntryView(entry))
+})
+
+app.post('/api/vault/:id/reveal', requireSessionAuth, (req: AuthRequest, res) => {
+  const user = currentSessionUser(req, res)
+  if (!user) return
+  const key = vaultKeyOrRespond(res)
+  if (!key) return
+  const entry = vaultEntries.find((item) => item.id === req.params.id && item.ownerId === user.id)
+  if (!entry) {
+    res.status(404).json({ error: 'Credentialul nu a fost găsit' })
+    return
+  }
+  try {
+    res.json({ password: decryptPassword(entry.encryptedPassword, key) })
+  } catch {
+    res.status(500).json({ error: 'Parola salvată nu poate fi decriptată' })
+  }
+})
+
+app.delete('/api/vault/:id', requireSessionAuth, (req: AuthRequest, res) => {
+  const user = currentSessionUser(req, res)
+  if (!user) return
+  const index = vaultEntries.findIndex((item) => item.id === req.params.id && item.ownerId === user.id)
+  if (index < 0) {
+    res.status(404).json({ error: 'Credentialul nu a fost găsit' })
+    return
+  }
+  vaultEntries.splice(index, 1)
+  res.json({ id: req.params.id })
+})
+
+type NotificationTarget = 'all' | 'sector' | 'users'
+
+interface ManagedNotification {
+  id: string
+  title: string
+  message: string
+  target: NotificationTarget
+  sector?: string
+  users: string[]
+  createdAt: string
+  createdBy: string
+  readBy: string[]
+}
+
+const notifications: ManagedNotification[] = []
+let nextNotificationId = 1
+const notificationInputSchema = z.object({
+  title: z.string().trim().min(1).max(120),
+  message: z.string().trim().min(1).max(3000),
+  target: z.enum(['all', 'sector', 'users']),
+  sector: z.string().trim().optional(),
+  users: z.array(z.string().trim()).max(100).optional(),
+})
+
+function canViewNotification(user: NonNullable<AuthRequest['user']>, notification: ManagedNotification): boolean {
+  if (user.role === 'SUPER_ADMIN' || notification.target === 'all') return true
+  if (notification.target === 'users') return notification.users.includes(user.name)
+  const userSectors = user.role === 'SECTOR_CHIEF'
+    ? user.sectorIds.map((sector) => sector.replace('sector-', 'Sector '))
+    : [user.sectorId?.replace('sector-', 'Sector ') || '']
+  return Boolean(notification.sector && userSectors.includes(notification.sector))
+}
+
+function notificationView(user: NonNullable<AuthRequest['user']>, notification: ManagedNotification) {
+  const { readBy, users: _users, ...publicNotification } = notification
+  return {
+    ...publicNotification,
+    targetLabel: notification.target === 'all'
+      ? 'Toți utilizatorii'
+      : notification.target === 'sector'
+        ? notification.sector || 'Sector'
+        : 'Utilizatori selectați',
+    isRead: readBy.includes(user.name),
+  }
+}
+
+app.get('/api/notifications', requireAuth, (req: AuthRequest, res) => {
+  const user = req.user
+  if (!user) {
+    res.status(401).json({ error: 'Neautorizat' })
+    return
+  }
+  res.json(notifications
+    .filter((notification) => canViewNotification(user, notification))
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    .map((notification) => notificationView(user, notification)))
+})
+
+app.post('/api/notifications', requireAuth, (req: AuthRequest, res) => {
+  if (!req.user || req.user.role !== 'SUPER_ADMIN') {
+    res.status(403).json({ error: 'Doar administratorul poate publica anunțuri' })
+    return
+  }
+  const parsed = notificationInputSchema.safeParse(req.body)
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Anunțul nu este valid' })
+    return
+  }
+  const input = parsed.data
+  if (input.target === 'sector' && !configuredSectors.includes(input.sector || '')) {
+    res.status(400).json({ error: 'Selectați un sector valid' })
+    return
+  }
+  const selectedUsers = Array.from(new Set(input.users || []))
+  if (input.target === 'users' && (
+    selectedUsers.length === 0 ||
+    selectedUsers.some((name) => !managedUsers.some((managedUser) => managedUser.name === name && managedUser.status === 'Activ'))
+  )) {
+    res.status(400).json({ error: 'Selectați cel puțin un utilizator activ' })
+    return
+  }
+  const notification: ManagedNotification = {
+    id: `NOT-${String(nextNotificationId++).padStart(4, '0')}`,
+    title: input.title,
+    message: input.message,
+    target: input.target,
+    sector: input.target === 'sector' ? input.sector : undefined,
+    users: input.target === 'users' ? selectedUsers : [],
+    createdAt: new Date().toISOString(),
+    createdBy: req.user.name,
+    readBy: [],
+  }
+  notifications.unshift(notification)
+  addAudit(req, 'Creare', 'Notificări', `Anunțul „${notification.title}” a fost publicat`)
+  res.status(201).json(notificationView(req.user, notification))
+})
+
+app.put('/api/notifications/:id/read', requireAuth, (req: AuthRequest, res) => {
+  const user = req.user
+  if (!user) {
+    res.status(401).json({ error: 'Neautorizat' })
+    return
+  }
+  const notification = notifications.find((item) => item.id === req.params.id)
+  if (!notification || !canViewNotification(user, notification)) {
+    res.status(404).json({ error: 'Notificarea nu a fost găsită' })
+    return
+  }
+  if (!notification.readBy.includes(user.name)) notification.readBy.push(user.name)
+  res.json({ id: notification.id, isRead: true })
+})
+
+app.delete('/api/notifications/:id', requireAuth, (req: AuthRequest, res) => {
+  if (!req.user || req.user.role !== 'SUPER_ADMIN') {
+    res.status(403).json({ error: 'Doar administratorul poate șterge anunțuri' })
+    return
+  }
+  const index = notifications.findIndex((item) => item.id === req.params.id)
+  if (index < 0) {
+    res.status(404).json({ error: 'Anunțul nu a fost găsit' })
+    return
+  }
+  const [deleted] = notifications.splice(index, 1)
+  addAudit(req, 'Ștergere', 'Notificări', `Anunțul „${deleted.title}” a fost șters`)
+  res.json({ id: deleted.id })
 })
 
 interface ManagedFile {
@@ -378,12 +1041,27 @@ interface ManagedFile {
   sharedUsers: string[]
   shareMode: 'none' | 'sector' | 'users'
   deleted: boolean
+  deletedAt?: string
+  deletedBy?: string
   content: string
   createdAt: string
 }
 
 const managedFolders = ['Dosare 2026', 'Rapoarte', 'Instruire', 'Șabloane', 'Arhivă']
 const managedFiles: ManagedFile[] = []
+let nextManagedFileId = 1
+
+const managedFileInputSchema = z.object({
+  name: z.string().trim().min(1).max(255),
+  type: z.string().max(255).optional(),
+  size: z.number().int().min(0).max(100_000_000),
+  folder: z.string().trim().min(1).max(120),
+  sector: z.string().trim().max(100).optional(),
+  sharedWith: z.array(z.enum(['Sector 1', 'Sector 2', 'Sector 3', 'Sector 4'])).max(4).optional(),
+  sharedUsers: z.array(z.string().trim().min(1).max(120)).max(100).optional(),
+  shareMode: z.enum(['none', 'sector', 'users']).optional(),
+  content: z.string().max(140_000_000).regex(/^data:[^;,]+;base64,[A-Za-z0-9+/]*={0,2}$/),
+}).strict()
 
 function canAccessFile(req: AuthRequest, file: ManagedFile): boolean {
   if (!req.user) return false
@@ -400,7 +1078,11 @@ function canAccessFile(req: AuthRequest, file: ManagedFile): boolean {
     (file.shareMode === 'users' && file.sharedUsers.includes(req.user.name))
 }
 
-app.get('/api/files/folders', requireAuth, (_req: AuthRequest, res) => {
+app.get('/api/files/folders', requireAuth, (req: AuthRequest, res) => {
+  if (!req.user || !can(req.user, 'files', 'read')) {
+    res.status(403).json({ error: 'Nu aveți permisiunea de vizualizare a documentelor' })
+    return
+  }
   res.json(managedFolders)
 })
 
@@ -423,33 +1105,67 @@ app.post('/api/files/folders', requireAuth, (req: AuthRequest, res) => {
 })
 
 app.get('/api/files', requireAuth, (req: AuthRequest, res) => {
+  if (!req.user || !can(req.user, 'files', 'read')) {
+    res.status(403).json({ error: 'Nu aveți permisiunea de vizualizare a documentelor' })
+    return
+  }
   res.json(managedFiles.filter((file) => canAccessFile(req, file)))
 })
 
 app.post('/api/files', requireAuth, (req: AuthRequest, res) => {
-  if (!req.user) {
-    res.status(401).json({ error: 'Neautorizat' })
+  if (!req.user || !can(req.user, 'files', 'create')) {
+    res.status(403).json({ error: 'Nu aveți permisiunea de încărcare a documentelor' })
     return
   }
-  const body = req.body as Partial<ManagedFile>
-  if (!body.name?.trim() || !body.content) {
-    res.status(400).json({ error: 'Fișierul este obligatoriu' })
+  const parsed = managedFileInputSchema.safeParse(req.body)
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Datele fișierului nu sunt valide' })
+    return
+  }
+  const body = parsed.data
+  const dataUrlMatch = /^data:([^;,]+);base64,([A-Za-z0-9+/]*={0,2})$/.exec(body.content)
+  if (!dataUrlMatch) {
+    res.status(400).json({ error: 'Conținutul fișierului nu este valid' })
+    return
+  }
+  const fileBytes = Buffer.from(dataUrlMatch[2], 'base64')
+  if (fileBytes.toString('base64') !== dataUrlMatch[2]) {
+    res.status(400).json({ error: 'Conținutul fișierului nu este valid' })
+    return
+  }
+  const actualSize = fileBytes.length
+  if (actualSize > 100_000_000 || actualSize !== body.size) {
+    res.status(400).json({ error: 'Dimensiunea fișierului nu corespunde sau depășește limita de 100 MB' })
+    return
+  }
+  if (!managedFolders.includes(body.folder)) {
+    res.status(400).json({ error: 'Dosarul selectat nu există' })
+    return
+  }
+  const isAdmin = req.user.role === 'SUPER_ADMIN'
+  if (!isAdmin && (body.shareMode && body.shareMode !== 'none' || body.sharedWith?.length || body.sharedUsers?.length)) {
+    res.status(403).json({ error: 'Doar administratorul poate partaja documente' })
+    return
+  }
+  const sharedUsers = isAdmin ? body.sharedUsers || [] : []
+  if (isAdmin && sharedUsers.some((name) => !managedUsers.some((user) => user.name === name && user.status === 'Activ'))) {
+    res.status(400).json({ error: 'Lista utilizatorilor pentru partajare nu este validă' })
     return
   }
   const sector = req.user.role === 'SUPER_ADMIN'
     ? body.sector?.trim() || 'Sector 1'
     : assignedSector(req)
   const file: ManagedFile = {
-    id: `FILE-${String(managedFiles.length + 1).padStart(4, '0')}`,
+    id: `FILE-${String(nextManagedFileId++).padStart(4, '0')}`,
     name: body.name.trim(),
-    type: body.type || 'application/octet-stream',
-    size: Number(body.size || 0),
-    folder: body.folder?.trim() || 'Dosare 2026',
+    type: dataUrlMatch[1],
+    size: actualSize,
+    folder: body.folder,
     sector,
     owner: req.user.name,
-    sharedWith: Array.isArray(body.sharedWith) ? body.sharedWith : [],
-    sharedUsers: Array.isArray(body.sharedUsers) ? body.sharedUsers : [],
-    shareMode: body.shareMode || 'none',
+    sharedWith: isAdmin ? body.sharedWith || [] : [],
+    sharedUsers,
+    shareMode: isAdmin ? body.shareMode || 'none' : 'none',
     deleted: false,
     content: body.content,
     createdAt: new Date().toISOString(),
@@ -465,11 +1181,13 @@ app.put('/api/files/:id/trash', requireAuth, (req: AuthRequest, res) => {
     res.status(404).json({ error: 'Fișierul nu a fost găsit' })
     return
   }
-  if (!req.user || (!canAccessFile(req, file) && req.user.role !== 'SUPER_ADMIN') || (req.user.role === 'USER' && file.owner !== req.user.name)) {
+  if (!req.user || !can(req.user, 'files', 'delete') || (!canAccessFile(req, file) && req.user.role !== 'SUPER_ADMIN') || (req.user.role === 'USER' && file.owner !== req.user.name)) {
     res.status(403).json({ error: 'Nu aveți permisiunea de ștergere' })
     return
   }
   file.deleted = true
+  file.deletedAt = new Date().toISOString()
+  file.deletedBy = req.user.name
   addAudit(req, 'Ștergere', 'Documente', `Fișierul ${file.name} a fost mutat în coșul de gunoi`)
   res.json(file)
 })
@@ -480,11 +1198,13 @@ app.put('/api/files/:id/restore', requireAuth, (req: AuthRequest, res) => {
     res.status(404).json({ error: 'Fișierul nu a fost găsit' })
     return
   }
-  if (!req.user || req.user.role !== 'SUPER_ADMIN' || file.owner !== req.user.name) {
-    res.status(403).json({ error: 'Doar proprietarul poate restaura fișierul' })
+  if (!req.user || (!file.deleted) || (req.user.role !== 'SUPER_ADMIN' && file.owner !== req.user.name)) {
+    res.status(403).json({ error: 'Doar proprietarul sau administratorul poate restaura un fișier din coș' })
     return
   }
   file.deleted = false
+  file.deletedAt = undefined
+  file.deletedBy = undefined
   addAudit(req, 'Restaurare', 'Documente', `Fișierul ${file.name} a fost restaurat`)
   res.json(file)
 })
@@ -496,13 +1216,104 @@ app.delete('/api/files/:id', requireAuth, (req: AuthRequest, res) => {
     return
   }
   const file = managedFiles[index]
-  if (!req.user || req.user.role !== 'SUPER_ADMIN' || file.owner !== req.user.name) {
-    res.status(403).json({ error: 'Doar proprietarul poate șterge definitiv fișierul' })
+  if (!req.user || !file.deleted || req.user.role !== 'SUPER_ADMIN') {
+    res.status(403).json({ error: 'Doar administratorul poate șterge definitiv un fișier din coș' })
     return
   }
   const [deleted] = managedFiles.splice(index, 1)
   addAudit(req, 'Ștergere', 'Documente', `Fișierul ${deleted.name} a fost șters definitiv`)
   res.json(deleted)
+})
+
+app.get('/api/trash', requireAuth, (req: AuthRequest, res) => {
+  if (!req.user || req.user.role !== 'SUPER_ADMIN') {
+    res.status(403).json({ error: 'Doar administratorul poate accesa coșul de gunoi' })
+    return
+  }
+  const deletedRecords = records.filter((record) => record.deleted).map((record) => ({
+    id: record.id,
+    itemType: 'record' as const,
+    module: record.type === 'aduceri' ? 'Aduceri silite' : record.type === 'procese' ? 'Procese verbale' : 'RAP',
+    label: record.number || record.title,
+    owner: record.owner,
+    deletedAt: record.deletedAt || record.date,
+    deletedBy: record.deletedBy || 'Nespecificat',
+    recordType: record.type,
+  }))
+  const deletedFiles = managedFiles.filter((file) => file.deleted).map((file) => ({
+    id: file.id,
+    itemType: 'file' as const,
+    module: 'Documente',
+    label: file.name,
+    owner: file.owner,
+    deletedAt: file.deletedAt || file.createdAt,
+    deletedBy: file.deletedBy || 'Nespecificat',
+  }))
+  res.json([...deletedRecords, ...deletedFiles].sort((a, b) => b.deletedAt.localeCompare(a.deletedAt)))
+})
+
+app.put('/api/trash/records/:type/:id/restore', requireAuth, (req: AuthRequest, res) => {
+  if (!req.user || req.user.role !== 'SUPER_ADMIN') {
+    res.status(403).json({ error: 'Doar administratorul poate restaura înregistrări' })
+    return
+  }
+  const record = records.find((item) => item.id === req.params.id && item.type === req.params.type && item.deleted)
+  if (!record) {
+    res.status(404).json({ error: 'Înregistrarea ștearsă nu a fost găsită' })
+    return
+  }
+  record.deleted = false
+  record.deletedAt = undefined
+  record.deletedBy = undefined
+  addAudit(req, 'Restaurare', record.type === 'aduceri' ? 'Aduceri silite' : record.type === 'procese' ? 'Procese verbale' : 'RAP', `Înregistrarea ${record.id} a fost restaurată`)
+  res.json(withEffectiveStatus(record))
+})
+
+app.delete('/api/trash/records/:type/:id', requireAuth, (req: AuthRequest, res) => {
+  if (!req.user || req.user.role !== 'SUPER_ADMIN') {
+    res.status(403).json({ error: 'Doar administratorul poate șterge definitiv înregistrări' })
+    return
+  }
+  const index = records.findIndex((item) => item.id === req.params.id && item.type === req.params.type && item.deleted)
+  if (index < 0) {
+    res.status(404).json({ error: 'Înregistrarea ștearsă nu a fost găsită' })
+    return
+  }
+  const [deleted] = records.splice(index, 1)
+  addAudit(req, 'Ștergere', 'Coș de gunoi', `Înregistrarea ${deleted.id} a fost ștearsă definitiv`)
+  res.json({ id: deleted.id })
+})
+
+app.put('/api/trash/files/:id/restore', requireAuth, (req: AuthRequest, res) => {
+  if (!req.user || req.user.role !== 'SUPER_ADMIN') {
+    res.status(403).json({ error: 'Doar administratorul poate restaura fișiere' })
+    return
+  }
+  const file = managedFiles.find((item) => item.id === req.params.id && item.deleted)
+  if (!file) {
+    res.status(404).json({ error: 'Fișierul șters nu a fost găsit' })
+    return
+  }
+  file.deleted = false
+  file.deletedAt = undefined
+  file.deletedBy = undefined
+  addAudit(req, 'Restaurare', 'Documente', `Fișierul ${file.name} a fost restaurat`)
+  res.json({ id: file.id })
+})
+
+app.delete('/api/trash/files/:id', requireAuth, (req: AuthRequest, res) => {
+  if (!req.user || req.user.role !== 'SUPER_ADMIN') {
+    res.status(403).json({ error: 'Doar administratorul poate șterge definitiv fișiere' })
+    return
+  }
+  const index = managedFiles.findIndex((item) => item.id === req.params.id && item.deleted)
+  if (index < 0) {
+    res.status(404).json({ error: 'Fișierul șters nu a fost găsit' })
+    return
+  }
+  const [deleted] = managedFiles.splice(index, 1)
+  addAudit(req, 'Ștergere', 'Coș de gunoi', `Fișierul ${deleted.name} a fost șters definitiv`)
+  res.json({ id: deleted.id })
 })
 
 app.get('/api/statistics', requireAuth, (req: AuthRequest, res) => {

@@ -1,5 +1,8 @@
+import { googleApiError, type GoogleApiClient } from './googleApi.js'
+
 export interface StoredFile {
   id: string
+  storageId?: string
   name: string
   ownerId: string
   sectorId: string
@@ -8,7 +11,84 @@ export interface StoredFile {
 }
 
 export interface GoogleDriveStorage {
-  upload(file: StoredFile, stream: unknown): Promise<StoredFile>
-  download(fileId: string, userId: string): Promise<unknown>
+  upload(file: StoredFile, content: Uint8Array): Promise<StoredFile>
+  download(fileId: string): Promise<Uint8Array>
   remove(fileId: string): Promise<boolean>
+}
+
+export const MAX_STORED_FILE_SIZE = 100 * 1024 * 1024
+
+export class GoogleDriveRepository implements GoogleDriveStorage {
+  constructor(
+    private readonly folderId: string,
+    private readonly client: GoogleApiClient,
+  ) {
+    if (!folderId.trim()) throw new Error('Google Drive folder ID is required')
+  }
+
+  async upload(file: StoredFile, content: Uint8Array): Promise<StoredFile> {
+    if (!file.name.trim() || !file.mimeType.trim()) {
+      throw new Error('File name and MIME type are required')
+    }
+    if (file.size > MAX_STORED_FILE_SIZE) throw new Error('File exceeds the 100 MB size limit')
+    if (content.byteLength !== file.size) throw new Error('File size does not match uploaded content')
+
+    const startResponse = await this.client.request(
+      'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,mimeType,size&supportsAllDrives=true',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json; charset=UTF-8',
+          'X-Upload-Content-Type': file.mimeType,
+          'X-Upload-Content-Length': String(file.size),
+        },
+        body: JSON.stringify({
+          name: file.name,
+          mimeType: file.mimeType,
+          parents: [this.folderId],
+          appProperties: { applicationFileId: file.id, ownerId: file.ownerId, sectorId: file.sectorId },
+        }),
+      },
+    )
+    if (!startResponse.ok) throw await googleApiError(startResponse, 'Google Drive upload session creation')
+
+    const uploadUrl = startResponse.headers.get('Location')
+    if (!uploadUrl) throw new Error('Google Drive did not return a resumable upload URL')
+
+    const uploadContent = new Uint8Array(new ArrayBuffer(content.byteLength))
+    uploadContent.set(content)
+    const uploadResponse = await this.client.request(uploadUrl, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': file.mimeType,
+        'Content-Length': String(file.size),
+      },
+      body: uploadContent,
+    })
+    if (!uploadResponse.ok) throw await googleApiError(uploadResponse, 'Google Drive file upload')
+
+    const uploaded = await uploadResponse.json() as { id?: string }
+    if (!uploaded.id) throw new Error('Google Drive upload response did not contain a file ID')
+    return { ...file, storageId: uploaded.id }
+  }
+
+  async download(fileId: string): Promise<Uint8Array> {
+    if (!fileId.trim()) throw new Error('Google Drive file ID is required')
+    const response = await this.client.request(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`,
+    )
+    if (!response.ok) throw await googleApiError(response, 'Google Drive file download')
+    return new Uint8Array(await response.arrayBuffer())
+  }
+
+  async remove(fileId: string): Promise<boolean> {
+    if (!fileId.trim()) throw new Error('Google Drive file ID is required')
+    const response = await this.client.request(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?supportsAllDrives=true`,
+      { method: 'DELETE' },
+    )
+    if (response.status === 404) return false
+    if (!response.ok) throw await googleApiError(response, 'Google Drive file deletion')
+    return true
+  }
 }

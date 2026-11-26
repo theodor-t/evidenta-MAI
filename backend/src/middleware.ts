@@ -1,22 +1,29 @@
 import type { NextFunction, Request, Response } from 'express'
 import type { AuthenticatedUser } from './types.js'
+import { getSessionSecret, verifySessionToken } from './sessionAuth.js'
 
 export interface AuthRequest extends Request {
   user?: AuthenticatedUser
 }
 
-export function requireAuth(req: AuthRequest, res: Response, next: NextFunction) {
-  const roleHeader = req.header('x-mock-role')
-  const role = roleHeader === 'SUPER_ADMIN' || roleHeader === 'SECTOR_CHIEF' || roleHeader === 'USER'
-    ? roleHeader
-    : 'USER'
-  req.user = {
-    id: 'user-fictional-1',
-    name: 'Ilie Munteanu',
-    role,
-    sectorId: 'sector-2',
-    sectorIds: role === 'SECTOR_CHIEF' ? ['sector-1', 'sector-3'] : [],
+export function requireSessionAuth(req: AuthRequest, res: Response, next: NextFunction) {
+  res.setHeader('Cache-Control', 'no-store')
+  if (process.env.NODE_ENV === 'production' && !req.secure) {
+    res.status(400).json({ error: 'Aplicația necesită o conexiune HTTPS' })
+    return
   }
+  if (!getSessionSecret()) {
+    res.status(503).json({ error: 'Autentificarea securizată nu este configurată pe server' })
+    return
+  }
+  const authorization = req.header('authorization') || ''
+  const match = /^Bearer ([^\s]+)$/.exec(authorization)
+  const user = match ? verifySessionToken(match[1]) : null
+  if (!user) {
+    res.status(401).json({ error: 'Sesiune invalidă sau expirată' })
+    return
+  }
+  req.user = user
   next()
 }
 

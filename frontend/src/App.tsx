@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { BrowserRouter, Navigate, Route, Routes, useNavigate } from 'react-router-dom'
 import {
   Activity,
@@ -23,10 +23,15 @@ import {
   LogOut,
   BarChart3,
   BriefcaseBusiness,
+  Bug,
   ClipboardList,
   Scale,
   Plus,
   Pencil,
+  Copy,
+  ExternalLink,
+  Pin,
+  PinOff,
 } from 'lucide-react'
 import {
   Area,
@@ -43,6 +48,8 @@ import './App.css'
 
 type Role = 'SUPER_ADMIN' | 'SECTOR_CHIEF' | 'USER'
 type User = {
+  id: string
+  accessToken?: string
   name: string
   login: string
   role: Role
@@ -52,10 +59,56 @@ type User = {
   phone: string
 }
 
-const mockUsers: Record<string, User> = {
-  admin: { name: 'Ana Rusu', login: 'ana.rusu', role: 'SUPER_ADMIN', sector: 'Toate sectoarele', position: 'Administrator aplicație', rank: 'Căpitan', phone: '+373 000 000 01' },
-  chief: { name: 'Victor Moraru', login: 'victor.moraru', role: 'SECTOR_CHIEF', sector: 'Sector 1 • Sector 3', position: 'Șef de sector', rank: 'Maior', phone: '+373 000 000 02' },
-  user: { name: 'Ilie Munteanu', login: 'ilie.munteanu', role: 'USER', sector: 'Sector 2', position: 'Inspector operativ', rank: 'Locotenent', phone: '+373 000 000 03' },
+type Branding = { appName: string; logoUrl: string }
+type EditableRole = 'SECTOR_CHIEF' | 'USER'
+type PermissionResource = 'records' | 'files' | 'statistics'
+type PermissionAction = 'create' | 'read' | 'update' | 'delete' | 'manage'
+type PermissionMatrix = Record<EditableRole, Record<PermissionResource, Record<PermissionAction, boolean>>>
+type AppSettings = Branding & { sectors: string[]; permissions: PermissionMatrix }
+type PersonalNote = {
+  id: string
+  title: string
+  content: string
+  imageData: string | null
+  pinned: boolean
+  createdAt: string
+  updatedAt: string
+}
+type VaultEntry = {
+  id: string
+  serviceName: string
+  websiteUrl: string
+  username: string
+  description: string
+  createdAt: string
+  updatedAt: string
+}
+type PresenceUser = {
+  id: string
+  name: string
+  role: Role
+  lastSeen: string
+  online: boolean
+}
+type IssueReport = {
+  id: string
+  ownerName: string
+  title: string
+  description: string
+  screenshotData: string | null
+  status: 'NEW' | 'IN_PROGRESS' | 'REJECTED' | 'FINISHED'
+  response: string
+  createdAt: string
+  updatedAt: string
+}
+
+const API_BASE_URL = (
+  import.meta.env.VITE_API_BASE_URL ||
+  (import.meta.env.DEV ? 'http://127.0.0.1:3001' : window.location.origin)
+).replace(/\/$/, '')
+
+function apiUrl(path: string): string {
+  return `${API_BASE_URL}${path}`
 }
 
 const navItems = [
@@ -66,6 +119,9 @@ const navItems = [
   { label: 'Documente', to: '/documente', icon: Folder, roles: ['SUPER_ADMIN', 'SECTOR_CHIEF', 'USER'] as Role[] },
   { label: 'Profilul meu', to: '/profil', icon: CircleUserRound, roles: ['SUPER_ADMIN', 'SECTOR_CHIEF', 'USER'] as Role[] },
   { label: 'Notificări', to: '/notificari', icon: Bell, roles: ['SUPER_ADMIN', 'SECTOR_CHIEF', 'USER'] as Role[] },
+  { label: 'Notițe', to: '/notite', icon: FileText, roles: ['SUPER_ADMIN', 'SECTOR_CHIEF', 'USER'] as Role[] },
+  { label: 'Parole', to: '/parole', icon: ShieldCheck, roles: ['SUPER_ADMIN', 'SECTOR_CHIEF', 'USER'] as Role[] },
+  { label: 'Raportează o problemă', to: '/probleme', icon: Bug, roles: ['SECTOR_CHIEF', 'USER'] as Role[] },
 ]
 
 const adminItems = [
@@ -74,9 +130,31 @@ const adminItems = [
   { label: 'Statistici', to: '/statistici', icon: BarChart3, roles: ['SUPER_ADMIN', 'SECTOR_CHIEF'] as Role[] },
   { label: 'Coș de gunoi', to: '/cos-gunoi', icon: Trash2, roles: ['SUPER_ADMIN'] as Role[] },
   { label: 'Setări', to: '/setari', icon: Settings, roles: ['SUPER_ADMIN'] as Role[] },
+  { label: 'Rapoarte de probleme', to: '/probleme', icon: Bug, roles: ['SUPER_ADMIN'] as Role[] },
 ]
 
-function Login({ onLogin }: { onLogin: (user: User) => void }) {
+function sessionHeaders(user: User, json = false): HeadersInit {
+  return {
+    ...(json ? { 'Content-Type': 'application/json' } : {}),
+    ...(user.accessToken ? { Authorization: `Bearer ${user.accessToken}` } : {}),
+  }
+}
+
+function getSessionExpiry(accessToken: string): number | null {
+  try {
+    const payloadPart = accessToken.split('.')[1]
+    if (!payloadPart) return null
+    const base64 = payloadPart.replace(/-/g, '+').replace(/_/g, '/')
+    const paddedBase64 = base64.padEnd(Math.ceil(base64.length / 4) * 4, '=')
+    const bytes = Uint8Array.from(atob(paddedBase64), (character) => character.charCodeAt(0))
+    const payload = JSON.parse(new TextDecoder().decode(bytes)) as { exp?: unknown }
+    return typeof payload.exp === 'number' ? payload.exp * 1000 : null
+  } catch {
+    return null
+  }
+}
+
+function Login({ onLogin, branding, brandingError }: { onLogin: (user: User) => void; branding: Branding; brandingError: string }) {
   const [showPassword, setShowPassword] = useState(false)
   const [login, setLogin] = useState('')
   const [password, setPassword] = useState('')
@@ -90,14 +168,16 @@ function Login({ onLogin }: { onLogin: (user: User) => void }) {
       return
     }
     try {
-      const response = await fetch('http://127.0.0.1:3001/api/auth/login', {
+      const response = await fetch(apiUrl('/api/auth/login'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ login: account, password }),
       })
       if (response.ok) {
-        const managedUser = await response.json() as { name: string; login: string; role: Role; sector: string }
+        const managedUser = await response.json() as { id: string; accessToken?: string | null; name: string; login: string; role: Role; sector: string }
         onLogin({
+          id: managedUser.id,
+          accessToken: managedUser.accessToken || undefined,
           name: managedUser.name,
           login: managedUser.login,
           role: managedUser.role,
@@ -117,14 +197,15 @@ function Login({ onLogin }: { onLogin: (user: User) => void }) {
   return (
     <main className="login-page">
       <div className="login-brand">
-        <img src={logo} alt="Sigla Inspectoratului" />
+        <img src={branding.logoUrl || logo} alt={`Sigla ${branding.appName}`} />
       </div>
       <section className="login-card">
         <div className="login-heading">
-          <span className="eyebrow">ACCES INTERIOR</span>
+          <span className="eyebrow">{branding.appName} · ACCES INTERIOR</span>
           <h1>Autentificare</h1>
           <p>Introduceți datele contului autorizat.</p>
         </div>
+        {brandingError && <div className="form-error" role="alert">{brandingError}</div>}
         <form onSubmit={submit}>
           {error && <div className="form-error">{error}</div>}
           <label>
@@ -152,17 +233,102 @@ function Login({ onLogin }: { onLogin: (user: User) => void }) {
   )
 }
 
-function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
+function Shell({ user, onLogout, branding, brandingError, onBrandingChange }: { user: User; onLogout: () => void; branding: Branding; brandingError: string; onBrandingChange: (next: Branding) => void }) {
   const [sidebarOpen, setSidebarOpen] = useState(false)
+  const [unreadNotifications, setUnreadNotifications] = useState(0)
+  const [notificationError, setNotificationError] = useState('')
+  const [avatarData, setAvatarData] = useState<string | null>(null)
+  const [avatarError, setAvatarError] = useState('')
+  const [presenceUsers, setPresenceUsers] = useState<PresenceUser[]>([])
+  const [presenceError, setPresenceError] = useState('')
+  const [presenceLoading, setPresenceLoading] = useState(true)
   const navigate = useNavigate()
+
+  useEffect(() => {
+    let active = true
+    fetch(apiUrl('/api/profile/avatar'), { headers: sessionHeaders(user) })
+      .then(async (response) => {
+        if (!response.ok) {
+          const body = await response.json() as { error?: string }
+          throw new Error(body.error || 'Poza de profil nu a putut fi încărcată.')
+        }
+        return await response.json() as { imageData: string | null }
+      })
+      .then((profile) => {
+        if (active) {
+          setAvatarData(profile.imageData)
+          setAvatarError('')
+        }
+      })
+      .catch((loadError: unknown) => {
+        if (active) setAvatarError(loadError instanceof Error ? loadError.message : 'Poza de profil nu a putut fi încărcată.')
+      })
+    return () => { active = false }
+  }, [user])
+
+  useEffect(() => {
+    let active = true
+    async function sendHeartbeat() {
+      try {
+        const response = await fetch(apiUrl('/api/presence/heartbeat'), {
+          method: 'POST',
+          headers: sessionHeaders(user),
+        })
+        if (!response.ok) {
+          const body = await response.json() as { error?: string }
+          throw new Error(body.error || 'Prezența utilizatorilor nu a putut fi actualizată.')
+        }
+        const users = await response.json() as PresenceUser[]
+        if (active) {
+          setPresenceUsers(users)
+          setPresenceError('')
+        }
+      } catch (heartbeatError) {
+        if (active) setPresenceError(heartbeatError instanceof Error ? heartbeatError.message : 'Prezența utilizatorilor nu a putut fi actualizată.')
+      } finally {
+        if (active) setPresenceLoading(false)
+      }
+    }
+    void sendHeartbeat()
+    const timer = window.setInterval(() => { void sendHeartbeat() }, 30_000)
+    return () => {
+      active = false
+      window.clearInterval(timer)
+    }
+  }, [user])
+
+  useEffect(() => {
+    let active = true
+    fetch(apiUrl('/api/notifications'), { headers: sessionHeaders(user) })
+      .then(async (response) => {
+        if (!response.ok) throw new Error('Numărul notificărilor necitite nu a putut fi încărcat.')
+        return await response.json() as { isRead: boolean }[]
+      })
+      .then((items) => {
+        if (active) {
+          setUnreadNotifications(items.filter((item) => !item.isRead).length)
+          setNotificationError('')
+        }
+      })
+      .catch((loadError: unknown) => {
+        if (active) setNotificationError(loadError instanceof Error ? loadError.message : 'Eroare la încărcarea notificărilor.')
+      })
+    return () => { active = false }
+  }, [user])
+
+  const updateUnreadNotifications = useCallback((count: number) => {
+    setUnreadNotifications(count)
+    setNotificationError('')
+  }, [])
+
   return (
     <div className="app-shell">
       {sidebarOpen && <button className="sidebar-backdrop" onClick={() => setSidebarOpen(false)} aria-label="Închidere navigare" />}
       <aside className={sidebarOpen ? 'sidebar open' : 'sidebar'}>
         <div className="sidebar-brand">
-          <img src={logo} alt="Sigla oficială" />
+          <img src={branding.logoUrl || logo} alt={`Sigla ${branding.appName}`} />
           <div>
-            <strong>IGP</strong>
+            <strong>{branding.appName}</strong>
             <span>Gestiune internă</span>
           </div>
           <button className="mobile-close" onClick={() => setSidebarOpen(false)}><X size={20} /></button>
@@ -182,7 +348,7 @@ function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
           )}
         </nav>
         <button className="sidebar-user" onClick={() => navigate('/profil')}>
-          <span className="avatar">{user.name.split(' ').map((p) => p[0]).join('')}</span>
+          <UserAvatar user={user} imageData={avatarData}/>
           <span><strong>{user.name}</strong><small>{user.role === 'SUPER_ADMIN' ? 'Super administrator' : user.role === 'SECTOR_CHIEF' ? 'Șef de sector' : 'Utilizator'}</small></span>
           <ChevronRight size={16} />
         </button>
@@ -192,26 +358,31 @@ function Shell({ user, onLogout }: { user: User; onLogout: () => void }) {
           <button className="menu-button" onClick={() => setSidebarOpen(true)}><Menu size={21} /></button>
           <div className="search-box"><Search size={17} /><input placeholder="Căutare globală" /><kbd>⌘ K</kbd></div>
           <div className="topbar-actions">
-            <button className="icon-button" aria-label="Notificări" onClick={() => navigate('/notificari')}><Bell size={19} /><span className="notification-dot" /></button>
-            <button className="profile-button" onClick={() => navigate('/profil')}><span className="avatar small">{user.name.split(' ').map((p) => p[0]).join('')}</span><span className="profile-name">{user.name}</span><ChevronDown size={15} /></button>
+            <button className="icon-button" aria-label={`Notificări, ${unreadNotifications} necitite`} onClick={() => navigate('/notificari')}><Bell size={19} />{unreadNotifications > 0 && <span className="notification-dot" />}</button>
+            <button className="profile-button" onClick={() => navigate('/profil')}><UserAvatar user={user} imageData={avatarData} className="small"/><span className="profile-name">{user.name}</span><ChevronDown size={15} /></button>
             <button className="icon-button logout-button" aria-label="Deconectare" onClick={onLogout}><LogOut size={18} /></button>
           </div>
         </header>
         <main className="content">
+          {brandingError && <div className="form-error" role="alert">{brandingError}</div>}
+          {notificationError && <div className="form-error" role="alert">{notificationError}</div>}
           <Routes>
             <Route path="/" element={<Navigate to="/dashboard" replace />} />
-            <Route path="/dashboard" element={<Dashboard user={user} />} />
-            <Route path="/profil" element={<Profile user={user} />} />
+            <Route path="/dashboard" element={<Dashboard user={user} presenceUsers={presenceUsers} presenceError={presenceError} presenceLoading={presenceLoading} />} />
+            <Route path="/profil" element={<Profile user={user} avatarData={avatarData} avatarError={avatarError} onAvatarChange={(next) => { setAvatarData(next); setAvatarError('') }} />} />
             <Route path="/aduceri-silite" element={<RecordsModule user={user} type="aduceri" title="Aduceri silite" icon={BriefcaseBusiness} />} />
             <Route path="/procese-verbale" element={<RecordsModule user={user} type="procese" title="Procese verbale" icon={ClipboardList} />} />
             <Route path="/rap" element={<RecordsModule user={user} type="rap" title="RAP" icon={Scale} />} />
             <Route path="/documente" element={<FileManager user={user} />} />
-            <Route path="/notificari" element={<Placeholder title="Notificări" icon={Bell} description="Anunțuri și notificări legate de activitatea contului și a sectorului." />} />
-            <Route path="/utilizatori" element={<UserManagement />} />
-            <Route path="/jurnal" element={<AuditJournal />} />
+            <Route path="/notificari" element={<NotificationsPage user={user} onUnreadChange={updateUnreadNotifications} />} />
+            <Route path="/notite" element={<NotesPage user={user} />} />
+            <Route path="/parole" element={<PasswordVaultPage user={user} />} />
+            <Route path="/probleme" element={<IssueReportsPage user={user} />} />
+            <Route path="/utilizatori" element={<UserManagement user={user} />} />
+            <Route path="/jurnal" element={<AuditJournal user={user} />} />
             <Route path="/statistici" element={<StatisticsPage user={user} />} />
-            <Route path="/cos-gunoi" element={<Placeholder title="Coș de gunoi" icon={Trash2} description="Elemente șterse, restaurare și reguli de retenție." />} />
-            <Route path="/setari" element={<Placeholder title="Setări" icon={Settings} description="Configurarea aplicației, sectoarelor și permisunilor." />} />
+            <Route path="/cos-gunoi" element={<TrashBin user={user} />} />
+            <Route path="/setari" element={<SettingsPage user={user} onBrandingChange={onBrandingChange} />} />
             <Route path="*" element={<Navigate to="/dashboard" replace />} />
           </Routes>
         </main>
@@ -226,59 +397,329 @@ function NavLinkItem({ item, onNavigate }: { item: (typeof navItems)[number]; on
   return <button className={active ? 'nav-item active' : 'nav-item'} onClick={() => { navigate(item.to); onNavigate() }}><item.icon size={18} /><span>{item.label}</span></button>
 }
 
-const chartData = [
-  { name: 'Ian', value: 18 }, { name: 'Feb', value: 29 }, { name: 'Mar', value: 24 },
-  { name: 'Apr', value: 38 }, { name: 'Mai', value: 35 }, { name: 'Iun', value: 48 },
-  { name: 'Iul', value: 43 }, { name: 'Aug', value: 57 }, { name: 'Sep', value: 52 },
-]
+function UserAvatar({ user, imageData, className = '' }: { user: User; imageData: string | null; className?: string }) {
+  const initials = user.name.split(' ').map((part) => part[0]).join('')
+  return <span className={`avatar ${className}`} role="img" aria-label={`Fotografia de profil a utilizatorului ${user.name}`}>{imageData ? <img src={imageData} alt=""/> : initials}</span>
+}
 
-function Dashboard({ user }: { user: User }) {
+function formatPresence(lastSeen: string, online: boolean): string {
+  if (online) return 'Online acum'
+  const elapsed = Math.max(0, Date.now() - Date.parse(lastSeen))
+  if (elapsed < 60_000) return 'Activ recent'
+  if (elapsed < 60 * 60_000) return `Acum ${Math.floor(elapsed / 60_000)} min`
+  if (elapsed < 24 * 60 * 60_000) return `Acum ${Math.floor(elapsed / (60 * 60_000))} h`
+  return new Date(lastSeen).toLocaleString('ro-MD', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+}
+
+function PresencePanel({ users, error, loading }: { users: PresenceUser[]; error: string; loading: boolean }) {
+  return (
+    <section className="panel activity-panel presence-panel">
+      <div className="panel-heading"><div><span>ECHIPA</span><h2>Prezență recentă</h2></div><span className="presence-refresh">Actualizare automată</span></div>
+      {error
+        ? <p className="presence-message" role="alert">{error}</p>
+        : loading
+          ? <p className="presence-message">Se încarcă prezența utilizatorilor…</p>
+          : users.length === 0
+            ? <p className="presence-message">Nu există activitate recentă.</p>
+            : <div className="presence-list">{users.slice(0, 8).map((person) => (
+              <div className="presence-row" key={person.id}>
+                <span className={person.online ? 'presence-dot online' : 'presence-dot'}/>
+                <div><strong>{person.name}</strong><span>{person.role === 'SUPER_ADMIN' ? 'Super administrator' : person.role === 'SECTOR_CHIEF' ? 'Șef de sector' : 'Utilizator'}</span></div>
+                <time>{formatPresence(person.lastSeen, person.online)}</time>
+              </div>
+            ))}</div>}
+    </section>
+  )
+}
+
+function Dashboard({ user, presenceUsers, presenceError, presenceLoading }: { user: User; presenceUsers: PresenceUser[]; presenceError: string; presenceLoading: boolean }) {
+  const navigate = useNavigate()
+  const [data, setData] = useState<StatisticsData | null>(null)
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    let active = true
+    fetch(apiUrl('/api/statistics'), { headers: sessionHeaders(user) })
+      .then(async (response) => {
+        if (!response.ok) throw new Error((await response.json()).error || 'Statistica nu a putut fi încărcată.')
+        return await response.json() as StatisticsData
+      })
+      .then((statistics) => {
+        if (active) {
+          setData(statistics)
+          setError('')
+        }
+      })
+      .catch((loadError: unknown) => {
+        if (active) setError(loadError instanceof Error ? loadError.message : 'Eroare la încărcarea statisticii.')
+      })
+    return () => { active = false }
+  }, [user])
+
   const cards = [
-    { label: 'Toate înregistrările', value: '248', change: '+12%', icon: FileText, tone: 'blue' },
-    { label: 'Aduceri silite', value: '86', change: '+8%', icon: BriefcaseBusiness, tone: 'navy' },
-    { label: 'Procese verbale', value: '112', change: '+15%', icon: ClipboardList, tone: 'green' },
-    { label: 'RAP', value: '50', change: '+5%', icon: Scale, tone: 'gold' },
+    { label: 'Toate înregistrările', value: data?.totals.records ?? '—', icon: FileText, tone: 'blue' },
+    { label: 'Aduceri silite', value: data?.totals.aduceriSilite ?? '—', icon: BriefcaseBusiness, tone: 'navy' },
+    { label: 'Procese verbale', value: data?.totals.proceseVerbale ?? '—', icon: ClipboardList, tone: 'green' },
+    { label: 'RAP', value: data?.totals.rap ?? '—', icon: Scale, tone: 'gold' },
   ]
+  const chartData = data?.trend.map((item) => ({
+    name: item.name,
+    value: item.aduceri + item.procese + item.rap,
+  })) || []
+
+  function exportStatistics() {
+    if (!data) return
+    const rows = [
+      ['Luna', 'Aduceri silite', 'Procese verbale', 'RAP'],
+      ...data.trend.map((item) => [item.name, item.aduceri, item.procese, item.rap]),
+    ]
+    const csv = `\uFEFF${rows.map((row) => row.join(';')).join('\r\n')}`
+    const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }))
+    const link = document.createElement('a')
+    link.href = url
+    link.download = 'raport-activitate.csv'
+    link.click()
+    URL.revokeObjectURL(url)
+  }
+
   return (
     <>
       <div className="page-heading">
         <div><span className="eyebrow">PANOU CENTRAL</span><h1>Bun venit, {user.name.split(' ')[0]}</h1><p>Rezumatul activității pentru {user.sector}</p></div>
-        <div className="heading-actions"><button className="secondary-button"><Download size={17} /> Exportă</button><button className="primary-button"><Upload size={17} /> Adaugă document</button></div>
+        <div className="heading-actions"><button className="secondary-button" onClick={exportStatistics} disabled={!data}><Download size={17} /> Exportă</button><button className="primary-button" onClick={() => navigate('/documente')}><Upload size={17} /> Adaugă document</button></div>
       </div>
+      {error && <div className="form-error" role="alert">{error}</div>}
       <div className="stat-grid">
-        {cards.map((card) => <article className="stat-card" key={card.label}><div className={`stat-icon ${card.tone}`}><card.icon size={20} /></div><div><span>{card.label}</span><strong>{card.value}</strong></div><em>{card.change}</em></article>)}
+        {cards.map((card) => <article className="stat-card" key={card.label}><div className={`stat-icon ${card.tone}`}><card.icon size={20} /></div><div><span>{card.label}</span><strong>{card.value}</strong></div></article>)}
       </div>
       <div className="dashboard-grid">
         <section className="panel chart-panel">
-          <div className="panel-heading"><div><span>RAPORT ACTIVITATE</span><h2>Evoluția înregistrărilor</h2></div><button className="filter-button">Ultimele 9 luni <ChevronDown size={14} /></button></div>
+          <div className="panel-heading"><div><span>RAPORT ACTIVITATE</span><h2>Evoluția înregistrărilor</h2></div><span className="filter-button">Ultimele 6 luni</span></div>
           <div className="chart-wrap"><ResponsiveContainer width="100%" height="100%"><AreaChart data={chartData}><defs><linearGradient id="areaBlue" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor="#2563eb" stopOpacity={0.28}/><stop offset="95%" stopColor="#2563eb" stopOpacity={0}/></linearGradient></defs><CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e9edf5" /><XAxis dataKey="name" axisLine={false} tickLine={false} tick={{fill:'#7b8496',fontSize:12}} /><YAxis axisLine={false} tickLine={false} tick={{fill:'#7b8496',fontSize:12}} /><Tooltip /><Area type="monotone" dataKey="value" stroke="#2563eb" strokeWidth={3} fill="url(#areaBlue)" /></AreaChart></ResponsiveContainer></div>
         </section>
-        <section className="panel activity-panel">
-          <div className="panel-heading"><div><span>ACTIVITATE RECENTĂ</span><h2>Ultimele operațiuni</h2></div><button className="text-button">Vezi tot</button></div>
-          <div className="activity-list">
-            {[['AD','Andrei Dinu','a creat un proces verbal','Acum 12 minute'],['IM','Irina Munteanu','a încărcat un document','Acum 38 minute'],['VM','Vlad Marin','a modificat o înregistrare','Acum 1 oră']].map((row) => <div className="activity-row" key={row[0]}><span className="avatar small">{row[0]}</span><div><strong>{row[1]}</strong><p>{row[2]}</p></div><time>{row[3]}</time></div>)}
-          </div>
-        </section>
+        <PresencePanel users={presenceUsers} error={presenceError} loading={presenceLoading}/>
       </div>
       <section className="panel quick-panel">
         <div className="panel-heading"><div><span>ACȚIUNI RAPIDE</span><h2>Operațiuni frecvente</h2></div></div>
         <div className="quick-grid">
-          <button><BriefcaseBusiness size={21}/><span><strong>Aducere silită</strong><small>Adaugă o înregistrare nouă</small></span><ChevronRight size={16}/></button>
-          <button><ClipboardList size={21}/><span><strong>Proces verbal</strong><small>Creează document nou</small></span><ChevronRight size={16}/></button>
-          <button><Folder size={21}/><span><strong>Încarcă fișier</strong><small>Adaugă în dosarul privat</small></span><ChevronRight size={16}/></button>
+          <button onClick={() => navigate('/aduceri-silite')}><BriefcaseBusiness size={21}/><span><strong>Aduceri silite</strong><small>Deschide modulul</small></span><ChevronRight size={16}/></button>
+          <button onClick={() => navigate('/procese-verbale')}><ClipboardList size={21}/><span><strong>Procese verbale</strong><small>Deschide modulul</small></span><ChevronRight size={16}/></button>
+          <button onClick={() => navigate('/documente')}><Folder size={21}/><span><strong>Documente</strong><small>Deschide dosarele</small></span><ChevronRight size={16}/></button>
         </div>
       </section>
     </>
   )
 }
 
-function Profile({ user }: { user: User }) {
+function Profile({ user, avatarData, avatarError, onAvatarChange }: { user: User; avatarData: string | null; avatarError: string; onAvatarChange: (imageData: string | null) => void }) {
+  const [fileName, setFileName] = useState('')
+  const [error, setError] = useState('')
+  const [saving, setSaving] = useState(false)
+
+  function uploadAvatar(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.currentTarget.files?.[0]
+    if (!file) return
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || file.size > 5 * 1024 * 1024) {
+      setError('Imaginea trebuie să fie PNG, JPG sau WebP și să nu depășească 5 MB.')
+      event.currentTarget.value = ''
+      return
+    }
+    const reader = new FileReader()
+    reader.onerror = () => setError('Imaginea nu a putut fi citită.')
+    reader.onload = () => {
+      if (typeof reader.result !== 'string') {
+        setError('Imaginea nu a putut fi citită.')
+        return
+      }
+      void saveAvatar(reader.result, file.name)
+    }
+    reader.readAsDataURL(file)
+    event.currentTarget.value = ''
+  }
+
+  async function saveAvatar(imageData: string | null, selectedName = '') {
+    setSaving(true)
+    setError('')
+    try {
+      const response = await fetch(apiUrl('/api/profile/avatar'), {
+        method: 'PUT',
+        headers: sessionHeaders(user, true),
+        body: JSON.stringify({ imageData }),
+      })
+      if (!response.ok) {
+        const body = await response.json() as { error?: string }
+        throw new Error(body.error || 'Poza de profil nu a putut fi salvată.')
+      }
+      const result = await response.json() as { imageData: string | null }
+      onAvatarChange(result.imageData)
+      setFileName(selectedName)
+    } catch (saveError) {
+      setError(saveError instanceof Error ? saveError.message : 'Poza de profil nu a putut fi salvată.')
+    } finally {
+      setSaving(false)
+    }
+  }
+
   return (
     <>
       <div className="page-heading"><div><span className="eyebrow">CONT PERSONAL</span><h1>Profilul meu</h1><p>Informații despre cont și atribuiri.</p></div></div>
       <section className="profile-layout">
-        <article className="profile-card"><div className="profile-cover"/><span className="profile-avatar">{user.name.split(' ').map((p) => p[0]).join('')}</span><h2>{user.name}</h2><p>{user.position}</p><span className="status"><i/>Cont activ</span></article>
+        <article className="profile-card"><div className="profile-cover"/><UserAvatar user={user} imageData={avatarData} className="profile-avatar"/><h2>{user.name}</h2><p>{user.position}</p><span className="status"><i/>Cont activ</span><div className="profile-avatar-controls"><FilePicker id="profile-avatar-file" accept="image/png,image/jpeg,image/webp" fileName={fileName} hint="PNG, JPG sau WebP · maximum 5 MB" onChange={uploadAvatar}/>{avatarData && <button type="button" className="secondary-button" disabled={saving} onClick={() => void saveAvatar(null)}>Elimină poza</button>}{(error || avatarError) && <span className="profile-avatar-error" role="alert">{error || avatarError}</span>}</div></article>
         <article className="panel profile-details"><div className="panel-heading"><div><span>DATE CONT</span><h2>Informații personale</h2></div><button className="secondary-button">Editează</button></div><div className="detail-grid">{[['Utilizator',user.login],['Prenume',user.name.split(' ')[0]],['Nume',user.name.split(' ').slice(1).join(' ')],['Telefon',user.phone],['Funcție',user.position],['Grad',user.rank],['Sector / Sectoare',user.sector],['Rol',user.role],['Creat la','26.11.2026']].map(([label,value]) => <div key={label}><span>{label}</span><strong>{value}</strong></div>)}</div></article>
+      </section>
+    </>
+  )
+}
+
+function IssueReportsPage({ user }: { user: User }) {
+  const [reports, setReports] = useState<IssueReport[]>([])
+  const [title, setTitle] = useState('')
+  const [description, setDescription] = useState('')
+  const [screenshotData, setScreenshotData] = useState<string | null>(null)
+  const [screenshotName, setScreenshotName] = useState('')
+  const [screenshotError, setScreenshotError] = useState('')
+  const [error, setError] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [savingReportId, setSavingReportId] = useState<string | null>(null)
+  const [statusDrafts, setStatusDrafts] = useState<Record<string, IssueReport['status']>>({})
+  const [responseDrafts, setResponseDrafts] = useState<Record<string, string>>({})
+  const isAdmin = user.role === 'SUPER_ADMIN'
+
+  const loadReports = useCallback(async () => {
+    try {
+      const response = await fetch(apiUrl('/api/issues'), { headers: sessionHeaders(user) })
+      if (!response.ok) {
+        const body = await response.json() as { error?: string }
+        throw new Error(body.error || 'Raportările nu au putut fi încărcate.')
+      }
+      const items = await response.json() as IssueReport[]
+      setReports(items)
+      setStatusDrafts(Object.fromEntries(items.map((item) => [item.id, item.status])))
+      setResponseDrafts(Object.fromEntries(items.map((item) => [item.id, item.response])))
+      setError('')
+    } catch (loadError) {
+      setError(loadError instanceof Error ? loadError.message : 'Raportările nu au putut fi încărcate.')
+    }
+  }, [user])
+
+  useEffect(() => { void loadReports() }, [loadReports])
+
+  function uploadScreenshot(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.currentTarget.files?.[0]
+    if (!file) return
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || file.size > 5 * 1024 * 1024) {
+      setScreenshotError('Captura trebuie să fie PNG, JPG sau WebP și să nu depășească 5 MB.')
+      event.currentTarget.value = ''
+      return
+    }
+    const reader = new FileReader()
+    reader.onerror = () => setScreenshotError('Captura nu a putut fi citită.')
+    reader.onload = () => {
+      if (typeof reader.result !== 'string') {
+        setScreenshotError('Captura nu a putut fi citită.')
+        return
+      }
+      setScreenshotData(reader.result)
+      setScreenshotName(file.name)
+      setScreenshotError('')
+    }
+    reader.readAsDataURL(file)
+    event.currentTarget.value = ''
+  }
+
+  async function submitReport(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setSaving(true)
+    setError('')
+    try {
+      const response = await fetch(apiUrl('/api/issues'), {
+        method: 'POST',
+        headers: sessionHeaders(user, true),
+        body: JSON.stringify({ title, description, screenshotData }),
+      })
+      if (!response.ok) {
+        const body = await response.json() as { error?: string }
+        throw new Error(body.error || 'Raportul nu a putut fi trimis.')
+      }
+      setTitle('')
+      setDescription('')
+      setScreenshotData(null)
+      setScreenshotName('')
+      await loadReports()
+    } catch (submitError) {
+      setError(submitError instanceof Error ? submitError.message : 'Raportul nu a putut fi trimis.')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  async function updateReport(report: IssueReport) {
+    setSavingReportId(report.id)
+    setError('')
+    try {
+      const response = await fetch(apiUrl(`/api/issues/${report.id}`), {
+        method: 'PUT',
+        headers: sessionHeaders(user, true),
+        body: JSON.stringify({
+          status: statusDrafts[report.id] || report.status,
+          response: responseDrafts[report.id] ?? report.response,
+        }),
+      })
+      if (!response.ok) {
+        const body = await response.json() as { error?: string }
+        throw new Error(body.error || 'Raportul nu a putut fi actualizat.')
+      }
+      await loadReports()
+    } catch (updateError) {
+      setError(updateError instanceof Error ? updateError.message : 'Raportul nu a putut fi actualizat.')
+    } finally {
+      setSavingReportId(null)
+    }
+  }
+
+  const statusLabels: Record<IssueReport['status'], string> = {
+    NEW: 'Nouă',
+    IN_PROGRESS: 'În lucru',
+    REJECTED: 'Respins',
+    FINISHED: 'Finisat',
+  }
+
+  return (
+    <>
+      <div className="page-heading"><div><span className="eyebrow">{isAdmin ? 'ADMINISTRARE' : 'SUPORT'}</span><h1>{isAdmin ? 'Rapoarte de probleme' : 'Raportează o problemă'}</h1><p>{isAdmin ? 'Analizați sesizările și răspundeți utilizatorilor.' : 'Descrieți problema și urmăriți răspunsul administratorului.'}</p></div></div>
+      {error && <div className="form-error" role="alert">{error}</div>}
+      <section className="panel issue-compose">
+        <div className="panel-heading"><div><span>SESIZARE NOUĂ</span><h2>Descrie problema</h2></div></div>
+        <form className="issue-report-form" onSubmit={(event) => void submitReport(event)}>
+          <label><span>Denumire</span><input value={title} maxLength={120} required onChange={(event) => setTitle(event.target.value)} placeholder="De exemplu: Nu se salvează documentul"/></label>
+          <label><span>Descriere</span><textarea value={description} maxLength={10_000} rows={5} required onChange={(event) => setDescription(event.target.value)} placeholder="Descrieți pașii și ce rezultat așteptați."/></label>
+          <div className="issue-screenshot-field">
+            <span>Captură de ecran (opțional)</span>
+            <FilePicker id="issue-screenshot-file" accept="image/png,image/jpeg,image/webp" fileName={screenshotName} hint="PNG, JPG sau WebP · maximum 5 MB" onChange={uploadScreenshot}/>
+            {screenshotError && <span className="issue-error" role="alert">{screenshotError}</span>}
+            {screenshotData && <div className="issue-screenshot-preview"><img src={screenshotData} alt="Previzualizarea capturii atașate"/><button type="button" className="secondary-button" onClick={() => { setScreenshotData(null); setScreenshotName(''); setScreenshotError('') }}>Elimină captura</button></div>}
+          </div>
+          <button type="submit" className="primary-button" disabled={saving}>{saving ? 'Se trimite…' : 'Trimite raportarea'}</button>
+        </form>
+      </section>
+      <section className="issue-reports">
+        <div className="panel-heading"><div><span>{isAdmin ? 'INBOX ADMINISTRATOR' : 'SPAȚIU PERSONAL'}</span><h2>{isAdmin ? 'Toate raportările' : 'Rapoartele mele'}</h2></div></div>
+        {reports.length === 0
+          ? <div className="panel issue-empty">Nu există raportări de afișat.</div>
+          : <div className="issue-report-list">{reports.map((report) => (
+            <article className="panel issue-report-card" key={report.id}>
+              <header className="issue-report-heading"><div><span className={`issue-status ${report.status.toLowerCase()}`}>{statusLabels[report.status]}</span><h3>{report.title}</h3></div><time>{new Date(report.createdAt).toLocaleString('ro-MD')}</time></header>
+              {isAdmin && <p className="issue-reporter">Trimis de {report.ownerName}</p>}
+              <p className="issue-description">{report.description}</p>
+              {report.screenshotData && <img className="issue-screenshot" src={report.screenshotData} alt={`Captură atașată: ${report.title}`} loading="lazy"/>}
+              {report.response && <div className="issue-response"><strong>Răspuns de la administrator</strong><p>{report.response}</p></div>}
+              {isAdmin && <form className="issue-admin-form" onSubmit={(event) => { event.preventDefault(); void updateReport(report) }}>
+                <label><span>Stare</span><select value={statusDrafts[report.id] || report.status} onChange={(event) => setStatusDrafts((current) => ({ ...current, [report.id]: event.target.value as IssueReport['status'] }))}><option value="NEW">Nouă</option><option value="IN_PROGRESS">În lucru</option><option value="FINISHED">Finisat</option><option value="REJECTED">Respins</option></select></label>
+                <label><span>Răspuns pentru utilizator</span><textarea value={responseDrafts[report.id] ?? report.response} maxLength={5_000} rows={3} onChange={(event) => setResponseDrafts((current) => ({ ...current, [report.id]: event.target.value }))} placeholder="Scrieți răspunsul..."/></label>
+                <button type="submit" className="primary-button" disabled={savingReportId === report.id}>{savingReportId === report.id ? 'Se salvează…' : 'Salvează răspunsul'}</button>
+              </form>}
+            </article>
+          ))}</div>}
       </section>
     </>
   )
@@ -307,19 +748,17 @@ function RecordsModule({ user, type, title }: { user: User; type: ModuleRecord['
   const [editing, setEditing] = useState<ModuleRecord | null>(null)
   const [error, setError] = useState('')
 
-  async function loadRecords() {
+  const loadRecords = useCallback(async () => {
     try {
-      const response = await fetch(`http://127.0.0.1:3001/api/records/${type}`, {
-        headers: { 'x-mock-role': user.role },
-      })
+      const response = await fetch(apiUrl(`/api/records/${type}`), { headers: sessionHeaders(user) })
       if (!response.ok) throw new Error('Nu s-au putut încărca înregistrările.')
       setRecords(await response.json())
     } catch (loadError) {
       setError(loadError instanceof Error ? loadError.message : 'Eroare la încărcare.')
     }
-  }
+  }, [type, user])
 
-  useEffect(() => { void loadRecords() }, [type])
+  useEffect(() => { void loadRecords() }, [loadRecords])
 
   async function submitRecord(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -339,11 +778,11 @@ function RecordsModule({ user, type, title }: { user: User; type: ModuleRecord['
       status: type === 'aduceri' ? String(form.get('status') || 'ACTIV') as ModuleRecord['status'] : 'ACTIV',
     }
     const url = editing
-      ? `http://127.0.0.1:3001/api/records/${type}/${editing.id}`
-      : `http://127.0.0.1:3001/api/records/${type}`
+      ? apiUrl(`/api/records/${type}/${editing.id}`)
+      : apiUrl(`/api/records/${type}`)
     const response = await fetch(url, {
       method: editing ? 'PUT' : 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-mock-role': user.role },
+      headers: sessionHeaders(user, true),
       body: JSON.stringify(payload),
     })
     if (!response.ok) {
@@ -358,11 +797,12 @@ function RecordsModule({ user, type, title }: { user: User; type: ModuleRecord['
 
   async function deleteRecord(record: ModuleRecord) {
     if (!window.confirm(`Ștergeți înregistrarea ${record.id}?`)) return
-    const response = await fetch(`http://127.0.0.1:3001/api/records/${type}/${record.id}`, {
+    const response = await fetch(apiUrl(`/api/records/${type}/${record.id}`), {
       method: 'DELETE',
-      headers: { 'x-mock-role': user.role },
+      headers: sessionHeaders(user),
     })
     if (response.ok) await loadRecords()
+    else setError((await response.json()).error || 'Înregistrarea nu a putut fi mutată în coș.')
   }
 
   const visibleRecords = records.filter((record) => `${record.id} ${record.title} ${record.number || ''} ${record.location || ''} ${record.sector}`.toLowerCase().includes(search.toLowerCase()))
@@ -457,6 +897,90 @@ type StatisticsData = {
   trend: { name: string; aduceri: number; procese: number; rap: number }[]
 }
 
+function TrashBin({ user }: { user: User }) {
+  type TrashItem = {
+    id: string
+    itemType: 'record' | 'file'
+    module: string
+    label: string
+    owner: string
+    deletedAt: string
+    deletedBy: string
+    recordType?: 'aduceri' | 'procese' | 'rap'
+  }
+  const [items, setItems] = useState<TrashItem[]>([])
+  const [search, setSearch] = useState('')
+  const [error, setError] = useState('')
+
+  const loadTrash = useCallback(async () => {
+    try {
+      const response = await fetch(apiUrl('/api/trash'), { headers: sessionHeaders(user) })
+      if (!response.ok) throw new Error((await response.json()).error || 'Coșul de gunoi nu a putut fi încărcat.')
+      setItems(await response.json())
+      setError('')
+    } catch (loadError) {
+      setError(loadError instanceof Error ? loadError.message : 'Eroare la încărcarea coșului de gunoi.')
+    }
+  }, [user])
+
+  useEffect(() => { void loadTrash() }, [loadTrash])
+
+  async function restoreItem(item: TrashItem) {
+    const url = item.itemType === 'file'
+      ? apiUrl(`/api/trash/files/${item.id}/restore`)
+      : apiUrl(`/api/trash/records/${item.recordType}/${item.id}/restore`)
+    const response = await fetch(url, { method: 'PUT', headers: sessionHeaders(user) })
+    if (!response.ok) {
+      setError((await response.json()).error || 'Elementul nu a putut fi restaurat.')
+      return
+    }
+    await loadTrash()
+  }
+
+  async function deleteItem(item: TrashItem) {
+    if (!window.confirm(`Ștergeți definitiv „${item.label}”? Această acțiune nu poate fi anulată.`)) return
+    const url = item.itemType === 'file'
+      ? apiUrl(`/api/trash/files/${item.id}`)
+      : apiUrl(`/api/trash/records/${item.recordType}/${item.id}`)
+    const response = await fetch(url, { method: 'DELETE', headers: sessionHeaders(user) })
+    if (!response.ok) {
+      setError((await response.json()).error || 'Elementul nu a putut fi șters definitiv.')
+      return
+    }
+    await loadTrash()
+  }
+
+  const visibleItems = items.filter((item) =>
+    `${item.label} ${item.module} ${item.owner} ${item.deletedBy}`.toLowerCase().includes(search.toLowerCase())
+  )
+
+  return (
+    <>
+      <div className="page-heading"><div><span className="eyebrow">ADMINISTRARE</span><h1>Coș de gunoi</h1><p>Restaurare sau ștergere definitivă a fișierelor și înregistrărilor.</p></div></div>
+      {error && <div className="form-error">{error}</div>}
+      <section className="panel records-panel">
+        <div className="table-search"><div className="search-box"><Search size={16}/><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Căutare în coș"/></div></div>
+        <div className="table-wrap">
+          <table>
+            <thead><tr><th>Element</th><th>Modul</th><th>Proprietar</th><th>Șters de</th><th>Șters la</th><th/></tr></thead>
+            <tbody>{visibleItems.map((item) => (
+              <tr key={`${item.itemType}-${item.id}`}>
+                <td><strong>{item.label}</strong></td>
+                <td>{item.module}</td>
+                <td>{item.owner}</td>
+                <td>{item.deletedBy}</td>
+                <td>{new Date(item.deletedAt).toLocaleString('ro-MD')}</td>
+                <td><div className="row-actions"><button className="secondary-button" onClick={() => void restoreItem(item)}>Restaurează</button><button className="icon-button" aria-label="Ștergere definitivă" onClick={() => void deleteItem(item)}><Trash2 size={15}/></button></div></td>
+              </tr>
+            ))}</tbody>
+          </table>
+        </div>
+        {visibleItems.length === 0 && <div className="empty-table">Coșul de gunoi este gol.</div>}
+      </section>
+    </>
+  )
+}
+
 function StatisticsPage({ user }: { user: User }) {
   const [data, setData] = useState<StatisticsData | null>(null)
   const [sector, setSector] = useState(user.role === 'SUPER_ADMIN' ? 'Toate sectoarele' : user.sector.split(' • ')[0])
@@ -469,14 +993,14 @@ function StatisticsPage({ user }: { user: User }) {
     if (sector !== 'Toate sectoarele') query.set('sector', sector)
     if (from) query.set('from', from)
     if (to) query.set('to', to)
-    void fetch(`http://127.0.0.1:3001/api/statistics?${query}`, { headers: { 'x-mock-role': user.role } })
+    void fetch(apiUrl(`/api/statistics?${query}`), { headers: sessionHeaders(user) })
       .then(async (response) => {
         if (!response.ok) throw new Error((await response.json()).error || 'Statisticile nu au putut fi încărcate.')
         setData(await response.json())
         setError('')
       })
       .catch((loadError: unknown) => setError(loadError instanceof Error ? loadError.message : 'Eroare la încărcarea statisticilor.'))
-  }, [user.role, sector, from, to])
+  }, [user, sector, from, to])
 
   const cards = data ? [
     { label: 'Toate înregistrările', value: data.totals.records, icon: FileText, tone: 'blue' },
@@ -512,7 +1036,7 @@ function StatisticsPage({ user }: { user: User }) {
   )
 }
 
-function AuditJournal() {
+function AuditJournal({ user }: { user: User }) {
   type AuditEntry = { id: string; date: string; user: string; role: string; action: string; module: string; details: string; ip: string }
   const [entries, setEntries] = useState<AuditEntry[]>([])
   const [search, setSearch] = useState('')
@@ -520,17 +1044,17 @@ function AuditJournal() {
   const [actionFilter, setActionFilter] = useState('Toate acțiunile')
   const [error, setError] = useState('')
 
-  async function loadAudit() {
+  const loadAudit = useCallback(async () => {
     try {
-      const response = await fetch('http://127.0.0.1:3001/api/audit', { headers: { 'x-mock-role': 'SUPER_ADMIN' } })
+      const response = await fetch(apiUrl('/api/audit'), { headers: sessionHeaders(user) })
       if (!response.ok) throw new Error((await response.json()).error || 'Jurnalul nu a putut fi încărcat.')
       setEntries(await response.json())
     } catch (loadError) {
       setError(loadError instanceof Error ? loadError.message : 'Eroare la încărcarea jurnalului.')
     }
-  }
+  }, [user])
 
-  useEffect(() => { void loadAudit() }, [])
+  useEffect(() => { void loadAudit() }, [loadAudit])
 
   const visibleEntries = entries.filter((entry) =>
     (moduleFilter === 'Toate modulele' || entry.module === moduleFilter) &&
@@ -572,11 +1096,765 @@ function AuditJournal() {
   )
 }
 
-function Placeholder({ title, icon: Icon, description }: { title: string; icon: typeof Folder; description: string }) {
+function SettingsPage({ user, onBrandingChange }: { user: User; onBrandingChange: (next: Branding) => void }) {
+  const [settings, setSettings] = useState<AppSettings | null>(null)
+  const [error, setError] = useState('')
+  const [saved, setSaved] = useState(false)
+  const [logoFileName, setLogoFileName] = useState('')
+
+  const loadSettings = useCallback(async () => {
+    try {
+      const response = await fetch(apiUrl('/api/settings'), { headers: sessionHeaders(user) })
+      if (!response.ok) throw new Error((await response.json()).error || 'Setările nu au putut fi încărcate.')
+      setSettings(await response.json())
+      setError('')
+    } catch (loadError) {
+      setError(loadError instanceof Error ? loadError.message : 'Eroare la încărcarea setărilor.')
+    }
+  }, [user])
+
+  useEffect(() => { void loadSettings() }, [loadSettings])
+
+  function uploadLogo(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.currentTarget.files?.[0]
+    if (!file) return
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || file.size > 2 * 1024 * 1024) {
+      setError('Logo-ul trebuie să fie PNG, JPG sau WebP și să nu depășească 2 MB.')
+      event.currentTarget.value = ''
+      return
+    }
+    const reader = new FileReader()
+    reader.onerror = () => setError('Logo-ul nu a putut fi citit.')
+    reader.onload = () => {
+      const logoData = reader.result
+      if (typeof logoData !== 'string') {
+        setError('Logo-ul nu a putut fi citit.')
+        return
+      }
+      setSettings((current) => current ? { ...current, logoUrl: logoData } : current)
+      setLogoFileName(file.name)
+      setError('')
+      setSaved(false)
+    }
+    reader.readAsDataURL(file)
+    event.currentTarget.value = ''
+  }
+
+  function updatePermission(role: EditableRole, resource: PermissionResource, action: PermissionAction, value: boolean) {
+    setSettings((current) => current ? {
+      ...current,
+      permissions: {
+        ...current.permissions,
+        [role]: {
+          ...current.permissions[role],
+          [resource]: { ...current.permissions[role][resource], [action]: value },
+        },
+      },
+    } : current)
+    setSaved(false)
+  }
+
+  async function saveSettings(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!settings) return
+    try {
+      const response = await fetch(apiUrl('/api/settings'), {
+        method: 'PUT',
+        headers: sessionHeaders(user, true),
+        body: JSON.stringify(settings),
+      })
+      if (!response.ok) {
+        setError((await response.json()).error || 'Setările nu au putut fi salvate.')
+        setSaved(false)
+        return
+      }
+      const updated = await response.json() as AppSettings
+      setSettings(updated)
+      onBrandingChange({ appName: updated.appName, logoUrl: updated.logoUrl })
+      setError('')
+      setSaved(true)
+    } catch (saveError) {
+      setError(saveError instanceof Error ? saveError.message : 'Eroare la salvarea setărilor.')
+      setSaved(false)
+    }
+  }
+
+  const roles: { id: EditableRole; label: string }[] = [
+    { id: 'SECTOR_CHIEF', label: 'Șef de sector' },
+    { id: 'USER', label: 'Utilizator' },
+  ]
+  const actions: { id: PermissionAction; label: string }[] = [
+    { id: 'read', label: 'Vizualizare' },
+    { id: 'create', label: 'Adăugare' },
+    { id: 'update', label: 'Modificare' },
+    { id: 'delete', label: 'Ștergere' },
+  ]
+  const resources: { id: PermissionResource; label: string; actions: PermissionAction[] }[] = [
+    { id: 'records', label: 'Înregistrări', actions: ['read', 'create', 'update', 'delete'] },
+    { id: 'files', label: 'Documente', actions: ['read', 'create', 'delete'] },
+    { id: 'statistics', label: 'Statistici', actions: ['read'] },
+  ]
+
   return (
     <>
-      <div className="page-heading"><div><span className="eyebrow">MODUL DE GESTIUNE</span><h1>{title}</h1><p>{description}</p></div></div>
-      <section className="placeholder-panel"><div className="placeholder-icon"><Icon size={30}/></div><h2>Funcționalitate în pregătire</h2><p>Structura acestui modul este configurată pentru etapa următoare de implementare.</p><button className="secondary-button"><ChevronRight size={16}/> Înapoi la dashboard</button></section>
+      <div className="page-heading"><div><span className="eyebrow">ADMINISTRARE</span><h1>Setări</h1><p>Configurați aspectul aplicației și accesul rolurilor.</p></div></div>
+      {error && <div className="form-error" role="alert">{error}</div>}
+      {settings && (
+        <form className="settings-page" onSubmit={(event) => void saveSettings(event)}>
+          <section className="panel settings-section">
+            <div className="panel-heading"><div><span>IDENTITATE</span><h2>Aspectul aplicației</h2></div></div>
+            <div className="settings-general">
+              <label><span>Denumirea aplicației</span><input value={settings.appName} maxLength={80} required onChange={(event) => { setSettings({ ...settings, appName: event.target.value }); setSaved(false) }}/></label>
+              <div className="settings-upload-field"><span>Logo (PNG, JPG sau WebP; maximum 2 MB)</span><FilePicker id="branding-logo-file" accept="image/png,image/jpeg,image/webp" fileName={logoFileName} hint="Maximum 2 MB" onChange={uploadLogo}/></div>
+              <div className="settings-logo-preview"><img src={settings.logoUrl || logo} alt={`Previzualizare siglă ${settings.appName}`}/><span>Previzualizare</span>{settings.logoUrl && <button type="button" className="secondary-button" onClick={() => { setSettings({ ...settings, logoUrl: '' }); setLogoFileName(''); setSaved(false) }}>Elimină</button>}</div>
+            </div>
+          </section>
+
+          <section className="panel settings-section">
+            <div className="panel-heading"><div><span>STRUCTURĂ</span><h2>Sectoare</h2></div></div>
+            <div className="settings-sector-list">{settings.sectors.map((sector) => <div key={sector}><span>{sector}</span><small>Activ</small></div>)}</div>
+            <p className="settings-note">Lista actuală de patru sectoare este păstrată fixă.</p>
+          </section>
+
+          <section className="panel settings-section settings-permissions">
+            <div className="panel-heading"><div><span>CONTROL ACCES</span><h2>Permisiuni pe roluri</h2></div></div>
+            <p className="settings-note">Super administratorul păstrează acces complet. Modificările pentru celelalte roluri se aplică la salvare.</p>
+            {roles.map((role) => (
+              <div className="settings-role" key={role.id}>
+                <h3>{role.label}</h3>
+                <div className="table-wrap">
+                  <table>
+                    <thead><tr><th>Modul</th>{actions.map((action) => <th key={action.id}>{action.label}</th>)}</tr></thead>
+                    <tbody>{resources.map((resource) => (
+                      <tr key={resource.id}>
+                        <td><strong>{resource.label}</strong></td>
+                        {actions.map((action) => (
+                          <td key={action.id} className="permission-cell">
+                            {resource.actions.includes(action.id)
+                              ? <input type="checkbox" aria-label={`${role.label} - ${resource.label} - ${action.label}`} checked={settings.permissions[role.id][resource.id][action.id]} onChange={(event) => updatePermission(role.id, resource.id, action.id, event.target.checked)}/>
+                              : <span aria-hidden="true">—</span>}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}</tbody>
+                  </table>
+                </div>
+              </div>
+            ))}
+          </section>
+
+          <div className="settings-save">
+            {saved && <span role="status">Setările au fost salvate.</span>}
+            <button type="submit" className="primary-button">Salvează setările</button>
+          </div>
+        </form>
+      )}
+    </>
+  )
+}
+
+function FilePicker({ id, accept, fileName, hint, onChange }: {
+  id: string
+  accept: string
+  fileName: string
+  hint: string
+  onChange: (event: React.ChangeEvent<HTMLInputElement>) => void
+}) {
+  return (
+    <div className="file-picker">
+      <input id={id} className="file-picker-input" type="file" accept={accept} aria-describedby={`${id}-hint`} onChange={onChange}/>
+      <label className="file-picker-button" htmlFor={id}><Upload size={18}/><span>Alege un fișier</span></label>
+      <span className="file-picker-name">{fileName || 'Niciun fișier selectat'}</span>
+      <small id={`${id}-hint`}>{hint}</small>
+    </div>
+  )
+}
+
+function NotesPage({ user }: { user: User }) {
+  const [notes, setNotes] = useState<PersonalNote[]>([])
+  const [search, setSearch] = useState('')
+  const [sortBy, setSortBy] = useState<'updatedAt' | 'createdAt'>('updatedAt')
+  const [editingId, setEditingId] = useState<string | null>(null)
+  const [editorOpen, setEditorOpen] = useState(false)
+  const [title, setTitle] = useState('')
+  const [content, setContent] = useState('')
+  const [imageData, setImageData] = useState<string | null>(null)
+  const [imageFileName, setImageFileName] = useState('')
+  const [imageError, setImageError] = useState('')
+  const [error, setError] = useState('')
+  const [saving, setSaving] = useState(false)
+
+  const loadNotes = useCallback(async () => {
+    try {
+      const response = await fetch(apiUrl('/api/notes'), { headers: sessionHeaders(user) })
+      if (!response.ok) {
+        const body = await response.json() as { error?: string }
+        throw new Error(body.error || 'Notițele nu au putut fi încărcate.')
+      }
+      setNotes(await response.json() as PersonalNote[])
+      setError('')
+    } catch (loadError) {
+      setError(loadError instanceof Error ? loadError.message : 'Notițele nu au putut fi încărcate.')
+    }
+  }, [user])
+
+  useEffect(() => { void loadNotes() }, [loadNotes])
+
+  function openNewNote() {
+    setEditingId(null)
+    setTitle('')
+    setContent('')
+    setImageData(null)
+    setImageFileName('')
+    setImageError('')
+    setEditorOpen(true)
+  }
+
+  function openEditNote(note: PersonalNote) {
+    setEditingId(note.id)
+    setTitle(note.title)
+    setContent(note.content)
+    setImageData(note.imageData)
+    setImageFileName(note.imageData ? 'Imagine deja atașată' : '')
+    setImageError('')
+    setEditorOpen(true)
+  }
+
+  function uploadNoteImage(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.currentTarget.files?.[0]
+    if (!file) return
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || file.size > 5 * 1024 * 1024) {
+      setImageError('Imaginea trebuie să fie PNG, JPG sau WebP și să nu depășească 5 MB.')
+      event.currentTarget.value = ''
+      return
+    }
+    const reader = new FileReader()
+    reader.onerror = () => setImageError('Imaginea nu a putut fi citită.')
+    reader.onload = () => {
+      if (typeof reader.result !== 'string') {
+        setImageError('Imaginea nu a putut fi citită.')
+        return
+      }
+      setImageData(reader.result)
+      setImageFileName(file.name)
+      setImageError('')
+    }
+    reader.readAsDataURL(file)
+    event.currentTarget.value = ''
+  }
+
+  async function saveNote(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setSaving(true)
+    setError('')
+    try {
+      const response = await fetch(
+        editingId ? apiUrl(`/api/notes/${editingId}`) : apiUrl('/api/notes'),
+        {
+          method: editingId ? 'PUT' : 'POST',
+          headers: sessionHeaders(user, true),
+          body: JSON.stringify({ title, content, imageData }),
+        },
+      )
+      if (!response.ok) {
+        const body = await response.json() as { error?: string }
+        throw new Error(body.error || 'Notița nu a putut fi salvată.')
+      }
+      setEditorOpen(false)
+      await loadNotes()
+    } catch (saveError) {
+      setError(saveError instanceof Error ? saveError.message : 'Notița nu a putut fi salvată.')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  async function togglePin(note: PersonalNote) {
+    try {
+      const response = await fetch(apiUrl(`/api/notes/${note.id}`), {
+        method: 'PUT',
+        headers: sessionHeaders(user, true),
+        body: JSON.stringify({ pinned: !note.pinned }),
+      })
+      if (!response.ok) {
+        const body = await response.json() as { error?: string }
+        throw new Error(body.error || 'Fixarea notiței nu a reușit.')
+      }
+      await loadNotes()
+    } catch (pinError) {
+      setError(pinError instanceof Error ? pinError.message : 'Fixarea notiței nu a reușit.')
+    }
+  }
+
+  async function deleteNote(note: PersonalNote) {
+    if (!window.confirm(`Ștergeți notița „${note.title}”?`)) return
+    try {
+      const response = await fetch(apiUrl(`/api/notes/${note.id}`), {
+        method: 'DELETE',
+        headers: sessionHeaders(user),
+      })
+      if (!response.ok) {
+        const body = await response.json() as { error?: string }
+        throw new Error(body.error || 'Notița nu a putut fi ștearsă.')
+      }
+      await loadNotes()
+    } catch (deleteError) {
+      setError(deleteError instanceof Error ? deleteError.message : 'Notița nu a putut fi ștearsă.')
+    }
+  }
+
+  const visibleNotes = notes
+    .filter((note) => `${note.title}\n${note.content}`.toLocaleLowerCase('ro').includes(search.toLocaleLowerCase('ro')))
+    .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b[sortBy].localeCompare(a[sortBy]))
+
+  return (
+    <>
+      <div className="page-heading personal-page-heading">
+        <div><span className="eyebrow">SPAȚIU PERSONAL</span><h1>Notițe</h1><p>Idei, memento-uri și lucruri importante, private contului dumneavoastră.</p></div>
+        <button type="button" className="primary-button" onClick={openNewNote}><Plus size={16}/> Notiță nouă</button>
+      </div>
+      {error && <div className="form-error" role="alert">{error}</div>}
+      <section className="panel personal-toolbar">
+        <label className="search-box"><Search size={16}/><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Caută în titlu sau conținut"/></label>
+        <label className="sort-control"><span>Sortare</span><select value={sortBy} onChange={(event) => setSortBy(event.target.value as typeof sortBy)}><option value="updatedAt">Modificate recent</option><option value="createdAt">Create recent</option></select></label>
+      </section>
+      {visibleNotes.length === 0
+        ? <section className="panel personal-empty"><FileText size={28}/><strong>{search ? 'Nu s-au găsit notițe' : 'Încă nu aveți notițe'}</strong><span>{search ? 'Încercați alt termen de căutare.' : 'Creați o notiță pentru a salva informații importante.'}</span></section>
+        : <section className="personal-notes-grid">{visibleNotes.map((note) => (
+          <article className={note.pinned ? 'panel personal-note-card pinned' : 'panel personal-note-card'} key={note.id}>
+            <header><h2>{note.title}</h2><div className="personal-card-actions">
+              <button type="button" className="icon-button" aria-label={note.pinned ? 'Anulează fixarea' : 'Fixează notița'} title={note.pinned ? 'Anulează fixarea' : 'Fixează'} onClick={() => void togglePin(note)}>{note.pinned ? <PinOff size={16}/> : <Pin size={16}/>}</button>
+              <button type="button" className="icon-button" aria-label="Editează notița" onClick={() => openEditNote(note)}><Pencil size={15}/></button>
+              <button type="button" className="icon-button" aria-label="Șterge notița" onClick={() => void deleteNote(note)}><Trash2 size={15}/></button>
+            </div></header>
+            {note.imageData && <img className="personal-note-image" src={note.imageData} alt={`Imagine atașată la notița ${note.title}`} loading="lazy"/>}
+            <p className="personal-note-content">{note.content}</p>
+            <footer><span>{note.pinned ? 'Fixată' : 'Notiță personală'}</span><time>Modificată {new Date(note.updatedAt).toLocaleString('ro-MD')}</time></footer>
+          </article>
+        ))}</section>}
+      {editorOpen && (
+        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setEditorOpen(false) }}>
+          <section className="modal-card" role="dialog" aria-modal="true" aria-labelledby="note-editor-title">
+            <div className="modal-heading"><div><span className="eyebrow">{editingId ? 'MODIFICARE' : 'SPAȚIU PERSONAL'}</span><h2 id="note-editor-title">{editingId ? 'Editează notița' : 'Notiță nouă'}</h2></div><button type="button" className="icon-button" aria-label="Închide" onClick={() => setEditorOpen(false)}><X size={18}/></button></div>
+            <form className="personal-editor" onSubmit={(event) => void saveNote(event)}>
+              <label><span>Titlu</span><input value={title} maxLength={120} required onChange={(event) => setTitle(event.target.value)}/></label>
+              <label><span>Conținut</span><textarea value={content} maxLength={20_000} rows={8} required onChange={(event) => setContent(event.target.value)}/></label>
+              <div className="personal-image-field">
+                <span>Imagine (opțional)</span>
+                <FilePicker id="note-image-file" accept="image/png,image/jpeg,image/webp" fileName={imageFileName} hint="PNG, JPG sau WebP · maximum 5 MB" onChange={uploadNoteImage}/>
+                {imageError && <span className="personal-image-error" role="alert">{imageError}</span>}
+                {imageData && <div className="personal-image-preview"><img src={imageData} alt="Previzualizarea imaginii atașate"/><button type="button" className="secondary-button" onClick={() => { setImageData(null); setImageFileName(''); setImageError('') }}>Elimină imaginea</button></div>}
+              </div>
+              <div className="modal-actions"><button type="button" className="secondary-button" onClick={() => setEditorOpen(false)}>Anulează</button><button type="submit" className="primary-button" disabled={saving}>{saving ? 'Se salvează…' : 'Salvează notița'}</button></div>
+            </form>
+          </section>
+        </div>
+      )}
+    </>
+  )
+}
+
+function PasswordVaultPage({ user }: { user: User }) {
+  const [entries, setEntries] = useState<VaultEntry[]>([])
+  const [search, setSearch] = useState('')
+  const [sortBy, setSortBy] = useState<'serviceName' | 'updatedAt'>('serviceName')
+  const [locked, setLocked] = useState(false)
+  const [error, setError] = useState('')
+  const [copyNotice, setCopyNotice] = useState('')
+  const [modalOpen, setModalOpen] = useState(false)
+  const [editingId, setEditingId] = useState<string | null>(null)
+  const [serviceName, setServiceName] = useState('')
+  const [websiteUrl, setWebsiteUrl] = useState('')
+  const [username, setUsername] = useState('')
+  const [password, setPassword] = useState('')
+  const [description, setDescription] = useState('')
+  const [revealedPasswords, setRevealedPasswords] = useState<Record<string, string>>({})
+  const passwordTimers = useRef(new Map<string, number>())
+  const copyTimer = useRef<number | null>(null)
+  const isMounted = useRef(false)
+
+  const loadEntries = useCallback(async () => {
+    try {
+      const response = await fetch(apiUrl('/api/vault'), { headers: sessionHeaders(user) })
+      if (!response.ok) {
+        const body = await response.json() as { error?: string }
+        if (response.status === 503) setLocked(true)
+        throw new Error(body.error || 'Credentialele nu au putut fi încărcate.')
+      }
+      setEntries(await response.json() as VaultEntry[])
+      setLocked(false)
+      setError('')
+    } catch (loadError) {
+      setError(loadError instanceof Error ? loadError.message : 'Credentialele nu au putut fi încărcate.')
+    }
+  }, [user])
+
+  useEffect(() => { void loadEntries() }, [loadEntries])
+  useEffect(() => {
+    isMounted.current = true
+    return () => {
+      isMounted.current = false
+      passwordTimers.current.forEach((timer) => window.clearTimeout(timer))
+      passwordTimers.current.clear()
+      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
+    }
+  }, [])
+
+  function openNewEntry() {
+    setEditingId(null)
+    setServiceName('')
+    setWebsiteUrl('')
+    setUsername('')
+    setPassword('')
+    setDescription('')
+    setModalOpen(true)
+  }
+
+  function openEditEntry(entry: VaultEntry) {
+    setEditingId(entry.id)
+    setServiceName(entry.serviceName)
+    setWebsiteUrl(entry.websiteUrl)
+    setUsername(entry.username)
+    setPassword('')
+    setDescription(entry.description)
+    setModalOpen(true)
+  }
+
+  async function saveEntry(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setError('')
+    const enteredUrl = websiteUrl.trim()
+    const normalizedUrl = /^[a-z][a-z\d+.-]*:/i.test(enteredUrl) ? enteredUrl : `https://${enteredUrl}`
+    const payload: Record<string, string> = {
+      serviceName,
+      websiteUrl: normalizedUrl,
+      username,
+      description,
+    }
+    if (!editingId || password) payload.password = password
+    try {
+      const response = await fetch(
+        editingId ? apiUrl(`/api/vault/${editingId}`) : apiUrl('/api/vault'),
+        {
+          method: editingId ? 'PUT' : 'POST',
+          headers: sessionHeaders(user, true),
+          body: JSON.stringify(payload),
+        },
+      )
+      if (!response.ok) {
+        const body = await response.json() as { error?: string }
+        if (response.status === 503) setLocked(true)
+        throw new Error(body.error || 'Credentialul nu a putut fi salvat.')
+      }
+      setModalOpen(false)
+      setPassword('')
+      await loadEntries()
+    } catch (saveError) {
+      setError(saveError instanceof Error ? saveError.message : 'Credentialul nu a putut fi salvat.')
+    }
+  }
+
+  async function requestPassword(entry: VaultEntry): Promise<string> {
+    const response = await fetch(apiUrl(`/api/vault/${entry.id}/reveal`), {
+      method: 'POST',
+      headers: sessionHeaders(user),
+    })
+    if (!response.ok) {
+      const body = await response.json() as { error?: string }
+      if (response.status === 503) setLocked(true)
+      throw new Error(body.error || 'Parola nu a putut fi accesată.')
+    }
+    const body = await response.json() as { password?: string }
+    if (typeof body.password !== 'string') throw new Error('Răspuns invalid de la server.')
+    return body.password
+  }
+
+  async function toggleReveal(entry: VaultEntry) {
+    const existing = revealedPasswords[entry.id]
+    if (existing !== undefined) {
+      const timer = passwordTimers.current.get(entry.id)
+      if (timer !== undefined) window.clearTimeout(timer)
+      passwordTimers.current.delete(entry.id)
+      setRevealedPasswords((current) => {
+        const next = { ...current }
+        delete next[entry.id]
+        return next
+      })
+      return
+    }
+    try {
+      const secret = await requestPassword(entry)
+      if (!isMounted.current) return
+      setRevealedPasswords((current) => ({ ...current, [entry.id]: secret }))
+      const timer = window.setTimeout(() => {
+        setRevealedPasswords((current) => {
+          const next = { ...current }
+          delete next[entry.id]
+          return next
+        })
+        passwordTimers.current.delete(entry.id)
+      }, 20_000)
+      passwordTimers.current.set(entry.id, timer)
+      setError('')
+    } catch (revealError) {
+      setError(revealError instanceof Error ? revealError.message : 'Parola nu a putut fi accesată.')
+    }
+  }
+
+  function showCopyNotice(message: string) {
+    setCopyNotice(message)
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
+    copyTimer.current = window.setTimeout(() => setCopyNotice(''), 2200)
+  }
+
+  async function copyValue(value: string, message: string) {
+    try {
+      await navigator.clipboard.writeText(value)
+      showCopyNotice(message)
+      setError('')
+    } catch {
+      setError('Clipboard-ul nu este disponibil în acest browser.')
+    }
+  }
+
+  async function copyPassword(entry: VaultEntry) {
+    try {
+      const secret = await requestPassword(entry)
+      if (!isMounted.current) return
+      await navigator.clipboard.writeText(secret)
+      if (!isMounted.current) return
+      showCopyNotice('Parolă copiată!')
+      setError('')
+    } catch (copyError) {
+      setError(copyError instanceof Error ? copyError.message : 'Parola nu a putut fi copiată.')
+    }
+  }
+
+  async function deleteEntry(entry: VaultEntry) {
+    if (!window.confirm(`Ștergeți datele salvate pentru „${entry.serviceName}”?`)) return
+    try {
+      const response = await fetch(apiUrl(`/api/vault/${entry.id}`), {
+        method: 'DELETE',
+        headers: sessionHeaders(user),
+      })
+      if (!response.ok) {
+        const body = await response.json() as { error?: string }
+        throw new Error(body.error || 'Credentialul nu a putut fi șters.')
+      }
+      const timer = passwordTimers.current.get(entry.id)
+      if (timer !== undefined) window.clearTimeout(timer)
+      passwordTimers.current.delete(entry.id)
+      setRevealedPasswords((current) => {
+        const next = { ...current }
+        delete next[entry.id]
+        return next
+      })
+      await loadEntries()
+    } catch (deleteError) {
+      setError(deleteError instanceof Error ? deleteError.message : 'Credentialul nu a putut fi șters.')
+    }
+  }
+
+  const visibleEntries = entries
+    .filter((entry) => `${entry.serviceName}\n${entry.websiteUrl}\n${entry.username}`.toLocaleLowerCase('ro').includes(search.toLocaleLowerCase('ro')))
+    .sort((a, b) => sortBy === 'serviceName'
+      ? a.serviceName.localeCompare(b.serviceName, 'ro')
+      : b.updatedAt.localeCompare(a.updatedAt))
+
+  return (
+    <>
+      <div className="page-heading personal-page-heading">
+        <div><span className="eyebrow">SEIF PERSONAL</span><h1>Parole</h1><p>Credentialele sunt criptate pe server și vizibile doar contului dumneavoastră.</p></div>
+        <button type="button" className="primary-button" onClick={openNewEntry} disabled={locked}><Plus size={16}/> Adaugă credential</button>
+      </div>
+      <div className="vault-prototype-warning" role="note">Modul de test: datele sunt păstrate doar cât timp serverul rulează. Folosiți exclusiv credentiale fictive până la conectarea stocării persistente.</div>
+      {locked && <div className="vault-locked" role="status"><ShieldCheck size={20}/><span><strong>Seiful este blocat</strong> Administratorul trebuie să configureze cheia AES-256-GCM în mediul backend înainte de a salva sau accesa parole.</span></div>}
+      {error && <div className="form-error" role="alert">{error}</div>}
+      {copyNotice && <div className="copy-confirmation" role="status">{copyNotice}</div>}
+      <section className="panel personal-toolbar">
+        <label className="search-box"><Search size={16}/><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Caută site, URL sau login"/></label>
+        <label className="sort-control"><span>Sortare</span><select value={sortBy} onChange={(event) => setSortBy(event.target.value as typeof sortBy)}><option value="serviceName">Alfabetic</option><option value="updatedAt">Modificate recent</option></select></label>
+      </section>
+      {visibleEntries.length === 0
+        ? <section className="panel personal-empty"><ShieldCheck size={28}/><strong>{locked ? 'Parolele nu sunt disponibile' : search ? 'Nu s-au găsit credentiale' : 'Seiful este gol'}</strong><span>{locked ? 'Nu introduceți parole reale până la configurarea criptării.' : search ? 'Încercați alt termen de căutare.' : 'Adăugați un credential pentru a începe.'}</span></section>
+        : <section className="vault-grid">{visibleEntries.map((entry) => (
+          <article className="panel vault-card" key={entry.id}>
+            <header><div><span className="eyebrow">SERVICIU</span><h2>{entry.serviceName}</h2></div><div className="personal-card-actions">
+              <button type="button" className="icon-button" aria-label="Editează credentialul" onClick={() => openEditEntry(entry)}><Pencil size={15}/></button>
+              <button type="button" className="icon-button" aria-label="Șterge credentialul" onClick={() => void deleteEntry(entry)}><Trash2 size={15}/></button>
+            </div></header>
+            <div className="vault-field"><span>Adresă web</span><div className="vault-link-row"><a href={entry.websiteUrl} target="_blank" rel="noopener noreferrer">{entry.websiteUrl}</a><button type="button" className="icon-button" aria-label="Copiază linkul" title="Copiază linkul" onClick={() => void copyValue(entry.websiteUrl, 'Link copiat!')}><Copy size={15}/></button><a className="icon-button" href={entry.websiteUrl} target="_blank" rel="noopener noreferrer" aria-label="Deschide site-ul" title="Deschide site-ul"><ExternalLink size={15}/></a></div></div>
+            <div className="vault-field"><span>Login</span><div className="vault-copy-row"><strong>{entry.username}</strong><button type="button" className="icon-button" aria-label="Copiază loginul" title="Copiază loginul" onClick={() => void copyValue(entry.username, 'Login copiat!')}><Copy size={15}/></button></div></div>
+            <div className="vault-field"><span>Parolă</span><div className="vault-copy-row"><code>{revealedPasswords[entry.id] ?? '••••••••'}</code><button type="button" className="icon-button" aria-label={revealedPasswords[entry.id] !== undefined ? 'Ascunde parola' : 'Afișează parola'} title={revealedPasswords[entry.id] !== undefined ? 'Ascunde parola' : 'Afișează parola'} onClick={() => void toggleReveal(entry)}>{revealedPasswords[entry.id] !== undefined ? <EyeOff size={15}/> : <Eye size={15}/>}</button><button type="button" className="icon-button" aria-label="Copiază parola" title="Copiază parola" onClick={() => void copyPassword(entry)}><Copy size={15}/></button></div></div>
+            {entry.description && <p className="vault-description">{entry.description}</p>}
+            <footer>Modificat {new Date(entry.updatedAt).toLocaleString('ro-MD')}</footer>
+          </article>
+        ))}</section>}
+      {modalOpen && (
+        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) { setModalOpen(false); setPassword('') } }}>
+          <section className="modal-card" role="dialog" aria-modal="true" aria-labelledby="vault-editor-title">
+            <div className="modal-heading"><div><span className="eyebrow">SEIF PERSONAL</span><h2 id="vault-editor-title">{editingId ? 'Editează credentialul' : 'Credential nou'}</h2></div><button type="button" className="icon-button" aria-label="Închide" onClick={() => { setModalOpen(false); setPassword('') }}><X size={18}/></button></div>
+            <form className="personal-editor" onSubmit={(event) => void saveEntry(event)}>
+              <label><span>Site sau serviciu</span><input value={serviceName} maxLength={120} required onChange={(event) => setServiceName(event.target.value)}/></label>
+              <label><span>Adresă web (HTTP/HTTPS)</span><input value={websiteUrl} maxLength={2048} placeholder="exemplu.md sau https://exemplu.md" required onChange={(event) => setWebsiteUrl(event.target.value)}/></label>
+              <label><span>Login</span><input value={username} maxLength={200} required autoComplete="off" onChange={(event) => setUsername(event.target.value)}/></label>
+              <label><span>{editingId ? 'Parolă nouă (opțional)' : 'Parolă'}</span><input value={password} type="password" maxLength={2048} required={!editingId} autoComplete="new-password" onChange={(event) => setPassword(event.target.value)}/></label>
+              <label><span>Descriere (opțional)</span><textarea value={description} maxLength={2000} rows={3} onChange={(event) => setDescription(event.target.value)}/></label>
+              <div className="modal-actions"><button type="button" className="secondary-button" onClick={() => { setModalOpen(false); setPassword('') }}>Anulează</button><button type="submit" className="primary-button">Salvează</button></div>
+            </form>
+          </section>
+        </div>
+      )}
+    </>
+  )
+}
+
+function NotificationsPage({ user, onUnreadChange }: { user: User; onUnreadChange: (count: number) => void }) {
+  type NotificationItem = {
+    id: string
+    title: string
+    message: string
+    targetLabel: string
+    createdAt: string
+    createdBy: string
+    isRead: boolean
+  }
+  type Recipient = { id: string; name: string; status: 'Activ' | 'Blocat' }
+  const [notifications, setNotifications] = useState<NotificationItem[]>([])
+  const [recipients, setRecipients] = useState<Recipient[]>([])
+  const [title, setTitle] = useState('')
+  const [message, setMessage] = useState('')
+  const [target, setTarget] = useState<'all' | 'sector' | 'users'>('all')
+  const [sector, setSector] = useState('Sector 1')
+  const [selectedUsers, setSelectedUsers] = useState<string[]>([])
+  const [showUnreadOnly, setShowUnreadOnly] = useState(false)
+  const [error, setError] = useState('')
+
+  const loadNotifications = useCallback(async () => {
+    try {
+      const response = await fetch(apiUrl('/api/notifications'), {
+        headers: sessionHeaders(user),
+      })
+      if (!response.ok) throw new Error((await response.json()).error || 'Notificările nu au putut fi încărcate.')
+      const items = await response.json() as NotificationItem[]
+      setNotifications(items)
+      onUnreadChange(items.filter((item) => !item.isRead).length)
+      setError('')
+    } catch (loadError) {
+      setError(loadError instanceof Error ? loadError.message : 'Eroare la încărcarea notificărilor.')
+    }
+  }, [onUnreadChange, user])
+
+  useEffect(() => { void loadNotifications() }, [loadNotifications])
+
+  useEffect(() => {
+    if (user.role !== 'SUPER_ADMIN') return
+    let active = true
+    fetch(apiUrl('/api/users'), { headers: sessionHeaders(user) })
+      .then(async (response) => {
+        if (!response.ok) throw new Error((await response.json()).error || 'Lista utilizatorilor nu a putut fi încărcată.')
+        return await response.json() as Recipient[]
+      })
+      .then((items) => {
+        if (active) setRecipients(items.filter((item) => item.status === 'Activ'))
+      })
+      .catch((loadError: unknown) => {
+        if (active) setError(loadError instanceof Error ? loadError.message : 'Eroare la încărcarea utilizatorilor.')
+      })
+    return () => { active = false }
+  }, [user])
+
+  async function markAsRead(item: NotificationItem) {
+    try {
+      const response = await fetch(apiUrl(`/api/notifications/${item.id}/read`), {
+        method: 'PUT',
+        headers: sessionHeaders(user),
+      })
+      if (!response.ok) throw new Error((await response.json()).error || 'Notificarea nu a putut fi marcată ca citită.')
+      await loadNotifications()
+    } catch (readError) {
+      setError(readError instanceof Error ? readError.message : 'Eroare la actualizarea notificării.')
+    }
+  }
+
+  async function deleteNotification(item: NotificationItem) {
+    if (!window.confirm(`Ștergeți anunțul „${item.title}”?`)) return
+    try {
+      const response = await fetch(apiUrl(`/api/notifications/${item.id}`), {
+        method: 'DELETE',
+        headers: sessionHeaders(user),
+      })
+      if (!response.ok) throw new Error((await response.json()).error || 'Anunțul nu a putut fi șters.')
+      await loadNotifications()
+    } catch (deleteError) {
+      setError(deleteError instanceof Error ? deleteError.message : 'Eroare la ștergerea anunțului.')
+    }
+  }
+
+  async function publishNotification(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (target === 'users' && selectedUsers.length === 0) {
+      setError('Selectați cel puțin un utilizator.')
+      return
+    }
+    try {
+      const response = await fetch(apiUrl('/api/notifications'), {
+        method: 'POST',
+        headers: sessionHeaders(user, true),
+        body: JSON.stringify({
+          title,
+          message,
+          target,
+          sector: target === 'sector' ? sector : undefined,
+          users: target === 'users' ? selectedUsers : [],
+        }),
+      })
+      if (!response.ok) throw new Error((await response.json()).error || 'Anunțul nu a putut fi publicat.')
+      setTitle('')
+      setMessage('')
+      setTarget('all')
+      setSelectedUsers([])
+      setError('')
+      await loadNotifications()
+    } catch (publishError) {
+      setError(publishError instanceof Error ? publishError.message : 'Eroare la publicarea anunțului.')
+    }
+  }
+
+  const visibleNotifications = notifications.filter((item) => !showUnreadOnly || !item.isRead)
+
+  return (
+    <>
+      <div className="page-heading"><div><span className="eyebrow">CENTRU DE INFORMARE</span><h1>Notificări</h1><p>Anunțuri pentru contul dumneavoastră și sector.</p></div></div>
+      {error && <div className="form-error" role="alert">{error}</div>}
+      {user.role === 'SUPER_ADMIN' && (
+        <section className="panel notification-compose">
+          <div className="panel-heading"><div><span>ADMINISTRARE</span><h2>Publică un anunț</h2></div></div>
+          <form className="notification-form" onSubmit={(event) => void publishNotification(event)}>
+            <label><span>Titlu</span><input value={title} maxLength={120} required onChange={(event) => setTitle(event.target.value)}/></label>
+            <label><span>Destinatari</span><select value={target} onChange={(event) => { setTarget(event.target.value as typeof target); setError('') }}><option value="all">Toți utilizatorii</option><option value="sector">Un sector</option><option value="users">Utilizatori selectați</option></select></label>
+            {target === 'sector' && <label><span>Sector</span><select value={sector} onChange={(event) => setSector(event.target.value)}>{['Sector 1','Sector 2','Sector 3','Sector 4'].map((item) => <option key={item}>{item}</option>)}</select></label>}
+            {target === 'users' && <div className="notification-recipient-list"><span>Selectați utilizatorii</span>{recipients.map((recipient) => <label key={recipient.id}><input type="checkbox" checked={selectedUsers.includes(recipient.name)} onChange={(event) => setSelectedUsers((current) => event.target.checked ? [...current, recipient.name] : current.filter((name) => name !== recipient.name))}/>{recipient.name}</label>)}</div>}
+            <label className="notification-message"><span>Mesaj</span><textarea value={message} maxLength={3000} rows={4} required onChange={(event) => setMessage(event.target.value)}/></label>
+            <button type="submit" className="primary-button">Publică anunțul</button>
+          </form>
+        </section>
+      )}
+      <section className="panel notification-list">
+        <div className="notification-toolbar">
+          <div><h2>Mesaje primite</h2><span>{notifications.filter((item) => !item.isRead).length} necitite</span></div>
+          <button type="button" className="secondary-button" aria-pressed={showUnreadOnly} onClick={() => setShowUnreadOnly((current) => !current)}>{showUnreadOnly ? 'Arată toate' : 'Doar necitite'}</button>
+        </div>
+        {visibleNotifications.length === 0
+          ? <div className="empty-table">{showUnreadOnly ? 'Nu aveți notificări necitite.' : 'Nu aveți notificări.'}</div>
+          : <div className="notification-cards">{visibleNotifications.map((item) => (
+            <article className={item.isRead ? 'notification-card' : 'notification-card unread'} key={item.id}>
+              <div className="notification-card-heading"><div><span className={item.isRead ? 'notification-status read' : 'notification-status'}>{item.isRead ? 'Citită' : 'Nouă'}</span><h3>{item.title}</h3></div><time>{new Date(item.createdAt).toLocaleString('ro-MD')}</time></div>
+              <p>{item.message}</p>
+              <div className="notification-card-footer"><span>{item.createdBy} · {item.targetLabel}</span><div className="notification-actions">{!item.isRead && <button type="button" className="secondary-button" onClick={() => void markAsRead(item)}>Marchează ca citită</button>}{user.role === 'SUPER_ADMIN' && <button type="button" className="icon-button" aria-label={`Șterge anunțul ${item.title}`} onClick={() => void deleteNotification(item)}><Trash2 size={15}/></button>}</div></div>
+            </article>
+          ))}</div>}
+      </section>
     </>
   )
 }
@@ -613,11 +1891,11 @@ function FileManager({ user }: { user: User }) {
   const [folderName, setFolderName] = useState('')
   const [error, setError] = useState('')
 
-  async function loadFiles() {
+  const loadFiles = useCallback(async () => {
     try {
       const [folderResponse, fileResponse] = await Promise.all([
-        fetch('http://127.0.0.1:3001/api/files/folders', { headers: { 'x-mock-role': user.role } }),
-        fetch('http://127.0.0.1:3001/api/files', { headers: { 'x-mock-role': user.role } }),
+        fetch(apiUrl('/api/files/folders'), { headers: sessionHeaders(user) }),
+        fetch(apiUrl('/api/files'), { headers: sessionHeaders(user) }),
       ])
       if (!folderResponse.ok || !fileResponse.ok) throw new Error('Nu s-au putut încărca documentele.')
       setFolders(await folderResponse.json())
@@ -625,16 +1903,25 @@ function FileManager({ user }: { user: User }) {
     } catch (loadError) {
       setError(loadError instanceof Error ? loadError.message : 'Eroare la încărcarea documentelor.')
     }
-  }
+  }, [user])
 
-  useEffect(() => { void loadFiles() }, [user.role])
+  useEffect(() => { void loadFiles() }, [loadFiles])
   useEffect(() => {
     if (user.role !== 'SUPER_ADMIN') return
-    void fetch('http://127.0.0.1:3001/api/users', { headers: { 'x-mock-role': 'SUPER_ADMIN' } })
-      .then((response) => response.ok ? response.json() : [])
-      .then((items: { name: string }[]) => setAvailableUsers(items.filter((item) => item.name !== user.name)))
-      .catch(() => setAvailableUsers([]))
-  }, [user.role, user.name])
+    let active = true
+    void fetch(apiUrl('/api/users'), { headers: sessionHeaders(user) })
+      .then(async (response) => {
+        if (!response.ok) throw new Error((await response.json()).error || 'Lista utilizatorilor nu a putut fi încărcată.')
+        return await response.json() as { name: string }[]
+      })
+      .then((items) => {
+        if (active) setAvailableUsers(items.filter((item) => item.name !== user.name))
+      })
+      .catch((loadError: unknown) => {
+        if (active) setError(loadError instanceof Error ? loadError.message : 'Eroare la încărcarea utilizatorilor.')
+      })
+    return () => { active = false }
+  }, [user])
 
   async function createFolder() {
     if (user.role !== 'SUPER_ADMIN') return
@@ -645,9 +1932,9 @@ function FileManager({ user }: { user: User }) {
     event.preventDefault()
     const name = folderName.trim()
     if (!name) return
-    const response = await fetch('http://127.0.0.1:3001/api/files/folders', {
+    const response = await fetch(apiUrl('/api/files/folders'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-mock-role': user.role },
+      headers: sessionHeaders(user, true),
       body: JSON.stringify({ name: name.trim() }),
     })
     if (!response.ok) {
@@ -678,9 +1965,9 @@ function FileManager({ user }: { user: User }) {
         reader.onerror = () => reject(new Error('Fișierul nu a putut fi citit.'))
         reader.readAsDataURL(selectedFile)
       })
-      const response = await fetch('http://127.0.0.1:3001/api/files', {
+      const response = await fetch(apiUrl('/api/files'), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-mock-role': user.role },
+        headers: sessionHeaders(user, true),
         body: JSON.stringify({
           name: selectedFile.name,
           type: selectedFile.type,
@@ -706,28 +1993,31 @@ function FileManager({ user }: { user: User }) {
   }
 
   async function moveToTrash(file: ManagedFile) {
-    const response = await fetch(`http://127.0.0.1:3001/api/files/${file.id}/trash`, {
+    const response = await fetch(apiUrl(`/api/files/${file.id}/trash`), {
       method: 'PUT',
-      headers: { 'x-mock-role': user.role },
+      headers: sessionHeaders(user),
     })
     if (response.ok) await loadFiles()
+    else setError((await response.json()).error || 'Fișierul nu a putut fi mutat în coș.')
   }
 
   async function restoreFile(file: ManagedFile) {
-    const response = await fetch(`http://127.0.0.1:3001/api/files/${file.id}/restore`, {
+    const response = await fetch(apiUrl(`/api/files/${file.id}/restore`), {
       method: 'PUT',
-      headers: { 'x-mock-role': user.role },
+      headers: sessionHeaders(user),
     })
     if (response.ok) await loadFiles()
+    else setError((await response.json()).error || 'Fișierul nu a putut fi restaurat.')
   }
 
   async function deleteForever(file: ManagedFile) {
     if (!window.confirm(`Ștergeți definitiv fișierul ${file.name}?`)) return
-    const response = await fetch(`http://127.0.0.1:3001/api/files/${file.id}`, {
+    const response = await fetch(apiUrl(`/api/files/${file.id}`), {
       method: 'DELETE',
-      headers: { 'x-mock-role': user.role },
+      headers: sessionHeaders(user),
     })
     if (response.ok) await loadFiles()
+    else setError((await response.json()).error || 'Fișierul nu a putut fi șters definitiv.')
   }
 
   function downloadFile(file: ManagedFile) {
@@ -804,7 +2094,7 @@ function FileManager({ user }: { user: User }) {
             </div>
           ) : (
           <div className="file-list">
-            {visibleFiles.map((file) => <article className="file-row" key={file.id}><div className="file-icon"><FileText size={20}/></div><div className="file-info"><strong>{file.name}</strong><span>{file.owner} • {file.sector} • {formatSize(file.size)}</span></div><div className="row-actions">{activeView === 'trash' ? <><button className="secondary-button" onClick={() => void restoreFile(file)}>Restaurează</button>{user.role === 'SUPER_ADMIN' && <button className="icon-button" aria-label="Ștergere definitivă" onClick={() => void deleteForever(file)}><Trash2 size={15}/></button>}</> : <><button className="icon-button" aria-label="Vizualizare și descărcare" onClick={() => downloadFile(file)}><Download size={15}/></button><button className="icon-button" aria-label="Ștergere" onClick={() => void moveToTrash(file)}><Trash2 size={15}/></button></>}</div></article>)}
+            {visibleFiles.map((file) => <article className="file-row" key={file.id}><div className="file-icon"><FileText size={20}/></div><div className="file-info"><strong>{file.name}</strong><span>{file.owner} • {file.sector} • {formatSize(file.size)}</span></div><div className="row-actions">{activeView === 'trash' ? <>{(user.role === 'SUPER_ADMIN' || file.owner === user.name) && <button className="secondary-button" onClick={() => void restoreFile(file)}>Restaurează</button>}{user.role === 'SUPER_ADMIN' && <button className="icon-button" aria-label="Ștergere definitivă" onClick={() => void deleteForever(file)}><Trash2 size={15}/></button>}</> : <><button className="icon-button" aria-label="Vizualizare și descărcare" onClick={() => downloadFile(file)}><Download size={15}/></button><button className="icon-button" aria-label="Ștergere" onClick={() => void moveToTrash(file)}><Trash2 size={15}/></button></>}</div></article>)}
             {visibleFiles.length === 0 && <div className="empty-table">{activeView === 'trash' ? 'Coșul de gunoi este gol.' : 'Nu există fișiere în acest dosar.'}</div>}
           </div>
           )}
@@ -847,7 +2137,7 @@ function FileManager({ user }: { user: User }) {
   )
 }
 
-function UserManagement() {
+function UserManagement({ user }: { user: User }) {
   type ManagedUser = { id: string; name: string; login: string; role: 'SUPER_ADMIN' | 'SECTOR_CHIEF' | 'USER'; sector: string; status: 'Activ' | 'Blocat' }
   const [users, setUsers] = useState<ManagedUser[]>([])
   const [search, setSearch] = useState('')
@@ -855,16 +2145,16 @@ function UserManagement() {
   const [editing, setEditing] = useState<ManagedUser | null>(null)
   const [error, setError] = useState('')
 
-  async function loadUsers() {
-    const response = await fetch('http://127.0.0.1:3001/api/users', { headers: { 'x-mock-role': 'SUPER_ADMIN' } })
+  const loadUsers = useCallback(async () => {
+    const response = await fetch(apiUrl('/api/users'), { headers: sessionHeaders(user) })
     if (!response.ok) {
       setError((await response.json()).error || 'Utilizatorii nu au putut fi încărcați.')
       return
     }
     setUsers(await response.json())
-  }
+  }, [user])
 
-  useEffect(() => { void loadUsers() }, [])
+  useEffect(() => { void loadUsers() }, [loadUsers])
 
   async function submitUser(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -878,9 +2168,9 @@ function UserManagement() {
       sector: role === 'SUPER_ADMIN' ? 'Toate sectoarele' : String(form.get('sector') || 'Sector 1'),
       status: String(form.get('status') || 'Activ') as ManagedUser['status'],
     }
-    const response = await fetch(editing ? `http://127.0.0.1:3001/api/users/${editing.id}` : 'http://127.0.0.1:3001/api/users', {
+    const response = await fetch(editing ? apiUrl(`/api/users/${editing.id}`) : apiUrl('/api/users'), {
       method: editing ? 'PUT' : 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-mock-role': 'SUPER_ADMIN' },
+      headers: sessionHeaders(user, true),
       body: JSON.stringify(payload),
     })
     if (!response.ok) {
@@ -895,9 +2185,9 @@ function UserManagement() {
 
   async function deleteUser(managedUser: ManagedUser) {
     if (!window.confirm(`Ștergeți utilizatorul ${managedUser.name}?`)) return
-    const response = await fetch(`http://127.0.0.1:3001/api/users/${managedUser.id}`, {
+    const response = await fetch(apiUrl(`/api/users/${managedUser.id}`), {
       method: 'DELETE',
-      headers: { 'x-mock-role': 'SUPER_ADMIN' },
+      headers: sessionHeaders(user),
     })
     if (response.ok) await loadUsers()
   }
@@ -940,15 +2230,65 @@ function UserManagement() {
 }
 
 export default function App() {
-  const [user, setUser] = useState<User | null>(() => sessionStorage.getItem('mockUser') ? mockUsers[sessionStorage.getItem('mockUser')!] : null)
+  const [user, setUser] = useState<User | null>(() => {
+    const savedSession = sessionStorage.getItem('authSession')
+    if (!savedSession) return null
+    try {
+      const parsed = JSON.parse(savedSession) as User
+      const expiresAt = parsed.accessToken ? getSessionExpiry(parsed.accessToken) : null
+      if (parsed.id && parsed.accessToken && parsed.name && parsed.login && expiresAt && expiresAt > Date.now()) return parsed
+      sessionStorage.removeItem('authSession')
+      return null
+    } catch {
+      return null
+    }
+  })
+  const [branding, setBranding] = useState<Branding>({ appName: 'IGP', logoUrl: '' })
+  const [brandingError, setBrandingError] = useState('')
+
+  useEffect(() => {
+    let active = true
+    fetch(apiUrl('/api/app-config'))
+      .then(async (response) => {
+        if (!response.ok) throw new Error('Denumirea aplicației și sigla nu au putut fi încărcate.')
+        return await response.json() as Branding
+      })
+      .then((config) => {
+        if (active) {
+          setBranding(config)
+          setBrandingError('')
+        }
+      })
+      .catch((loadError: unknown) => {
+        if (active) setBrandingError(loadError instanceof Error ? loadError.message : 'Eroare la încărcarea configurării aplicației.')
+      })
+    return () => { active = false }
+  }, [])
+
   function login(nextUser: User) {
-    const key = nextUser.login.split('.')[0] === 'ana' ? 'admin' : nextUser.login === 'victor.moraru' ? 'chief' : 'user'
-    sessionStorage.setItem('mockUser', key)
+    if (nextUser.accessToken) sessionStorage.setItem('authSession', JSON.stringify(nextUser))
     setUser(nextUser)
   }
-  function logout() {
-    sessionStorage.removeItem('mockUser')
+  const logout = useCallback(() => {
+    sessionStorage.removeItem('authSession')
     setUser(null)
+  }, [])
+  useEffect(() => {
+    if (!user?.accessToken) return
+    const expiresAt = getSessionExpiry(user.accessToken)
+    if (!expiresAt || expiresAt <= Date.now()) {
+      logout()
+      return
+    }
+    const timer = window.setTimeout(logout, expiresAt - Date.now())
+    return () => window.clearTimeout(timer)
+  }, [user, logout])
+  function updateBranding(next: Branding) {
+    setBranding(next)
+    setBrandingError('')
   }
-  return <BrowserRouter>{user ? <Shell user={user} onLogout={logout}/> : <Routes><Route path="*" element={<Login onLogin={login}/>} /></Routes>}</BrowserRouter>
+  return <BrowserRouter>{user
+    ? <Shell user={user} onLogout={logout} branding={branding} brandingError={brandingError} onBrandingChange={updateBranding}/>
+    : <Routes><Route path="*" element={<Login onLogin={login} branding={branding} brandingError={brandingError}/>} /></Routes>}
+  </BrowserRouter>
 }
