@@ -55,6 +55,27 @@ export class AppPersistence {
     return true
   }
 
+  async refreshCollection(name: string, filters: Record<string, unknown>): Promise<void> {
+    const collection = this.collections.find((item) => item.name === name)
+    const repository = this.repositories.get(name)
+    if (!collection || !repository) throw new Error(`Unknown state collection: ${name}`)
+
+    repository.invalidateCache?.()
+    const rows = await repository.list(filters)
+    const matches = (value: StateRecord) =>
+      Object.entries(filters).every(([key, expected]) => value[key] === expected)
+    const current = collection.read().filter((value) => !matches(value))
+    const hydrated = await Promise.all(rows.map((row) => this.hydrate(name, row)))
+    collection.replace([...current, ...hydrated])
+
+    const baseline = this.baseline.get(name) || new Map<string, StateRecord>()
+    for (const [id, value] of baseline) {
+      if (matches(value)) baseline.delete(id)
+    }
+    for (const row of rows) baseline.set(row.id, structuredClone(row))
+    this.baseline.set(name, baseline)
+  }
+
   async flush(): Promise<void> {
     for (const collection of this.collections) {
       const repository = this.repositories.get(collection.name)!

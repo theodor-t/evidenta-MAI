@@ -286,6 +286,13 @@ function recordInputError(error: z.ZodError): string {
     : 'Datele înregistrării nu sunt valide.'
 }
 
+async function refreshRecordIdCounters(): Promise<void> {
+  const persistence = statePersistence
+  if (!persistence) return
+  await persistenceQueue
+  await persistence.refreshCollection('counters', { id: 'counters' })
+}
+
 app.get('/api/records/:type', requireAuth, (req: AuthRequest, res) => {
   const type = Array.isArray(req.params.type) ? req.params.type[0] : req.params.type
   if (!isRecordType(type)) {
@@ -301,7 +308,7 @@ app.get('/api/records/:type', requireAuth, (req: AuthRequest, res) => {
     .map(withEffectiveStatus))
 })
 
-app.post('/api/records/:type', requireAuth, (req: AuthRequest, res) => {
+app.post('/api/records/:type', requireAuth, async (req: AuthRequest, res) => {
   const type = Array.isArray(req.params.type) ? req.params.type[0] : req.params.type
   if (!isRecordType(type)) {
     res.status(400).json({ error: 'Tip de înregistrare nevalid' })
@@ -326,6 +333,7 @@ app.post('/api/records/:type', requireAuth, (req: AuthRequest, res) => {
     res.status(400).json({ error: validationError })
     return
   }
+  await refreshRecordIdCounters()
   const prefix = type === 'aduceri' ? 'AS' : type === 'procese' ? 'PV' : 'RAP'
   const nextNumber = ++recordIdCounters[type]
   const record: ModuleRecord = {
@@ -1138,6 +1146,15 @@ function folderFileCount(folderId: string): number {
   return managedFiles.filter((file) => file.folderId === folderId).length
 }
 
+async function refreshManagedFolderState(folderId: string | string[], includeFiles = false): Promise<void> {
+  const persistence = statePersistence
+  if (!persistence) return
+  const id = Array.isArray(folderId) ? folderId[0] : folderId
+  await persistenceQueue
+  await persistence.refreshCollection('folders', { id })
+  if (includeFiles) await persistence.refreshCollection('files', { folderId: id })
+}
+
 function publicManagedFolder(folder: ManagedFolder) {
   return {
     id: folder.id,
@@ -1202,13 +1219,18 @@ app.post('/api/files/folders', requireAuth, async (req: AuthRequest, res) => {
 })
 
 app.delete('/api/files/folders/:id', requireAuth, async (req: AuthRequest, res) => {
+  if (!req.user || !can(req.user, 'files', 'delete')) {
+    res.status(403).json({ error: 'Nu aveți permisiunea de a șterge dosare' })
+    return
+  }
+  await refreshManagedFolderState(req.params.id, true)
   const index = managedFolders.findIndex((folder) => folder.id === req.params.id)
   if (index < 0) {
     res.status(404).json({ error: 'Dosarul nu a fost găsit' })
     return
   }
   const folder = managedFolders[index]
-  if (!req.user || !can(req.user, 'files', 'delete') || (folder.ownerId !== req.user.id && req.user.role !== 'SUPER_ADMIN')) {
+  if (folder.ownerId !== req.user.id && req.user.role !== 'SUPER_ADMIN') {
     res.status(403).json({ error: 'Puteți șterge doar dosarele proprii' })
     return
   }
@@ -1228,13 +1250,18 @@ app.delete('/api/files/folders/:id', requireAuth, async (req: AuthRequest, res) 
   res.json({ id: folder.id, deletedFiles: filesInFolder })
 })
 
-app.put('/api/files/folders/:id/trash', requireAuth, (req: AuthRequest, res) => {
+app.put('/api/files/folders/:id/trash', requireAuth, async (req: AuthRequest, res) => {
+  if (!req.user || !can(req.user, 'files', 'delete')) {
+    res.status(403).json({ error: 'Nu aveți permisiunea de ștergere' })
+    return
+  }
+  await refreshManagedFolderState(req.params.id)
   const folder = managedFolders.find((item) => item.id === req.params.id)
   if (!folder) {
     res.status(404).json({ error: 'Dosarul nu a fost găsit' })
     return
   }
-  if (!req.user || !can(req.user, 'files', 'delete') || (folder.ownerId !== req.user.id && req.user.role !== 'SUPER_ADMIN')) {
+  if (folder.ownerId !== req.user.id && req.user.role !== 'SUPER_ADMIN') {
     res.status(403).json({ error: 'Puteți muta doar dosarele proprii în coș' })
     return
   }
@@ -1249,13 +1276,18 @@ app.put('/api/files/folders/:id/trash', requireAuth, (req: AuthRequest, res) => 
   res.json(publicManagedFolder(folder))
 })
 
-app.put('/api/files/folders/:id/restore', requireAuth, (req: AuthRequest, res) => {
+app.put('/api/files/folders/:id/restore', requireAuth, async (req: AuthRequest, res) => {
+  if (!req.user || !can(req.user, 'files', 'delete')) {
+    res.status(403).json({ error: 'Nu aveți permisiunea de restaurare' })
+    return
+  }
+  await refreshManagedFolderState(req.params.id)
   const folder = managedFolders.find((item) => item.id === req.params.id)
   if (!folder) {
     res.status(404).json({ error: 'Dosarul nu a fost găsit' })
     return
   }
-  if (!req.user || !can(req.user, 'files', 'delete') || (folder.ownerId !== req.user.id && req.user.role !== 'SUPER_ADMIN')) {
+  if (folder.ownerId !== req.user.id && req.user.role !== 'SUPER_ADMIN') {
     res.status(403).json({ error: 'Puteți restaura doar dosarele proprii' })
     return
   }
@@ -1528,11 +1560,12 @@ app.delete('/api/trash/files/:id', requireAuth, (req: AuthRequest, res) => {
   res.json({ id: deleted.id })
 })
 
-app.put('/api/trash/folders/:id/restore', requireAuth, (req: AuthRequest, res) => {
+app.put('/api/trash/folders/:id/restore', requireAuth, async (req: AuthRequest, res) => {
   if (!req.user || req.user.role !== 'SUPER_ADMIN') {
     res.status(403).json({ error: 'Doar administratorul poate restaura dosare din coș' })
     return
   }
+  await refreshManagedFolderState(req.params.id)
   const folder = managedFolders.find((item) => item.id === req.params.id && item.deleted)
   if (!folder) {
     res.status(404).json({ error: 'Dosarul șters nu a fost găsit' })
@@ -1550,6 +1583,7 @@ app.delete('/api/trash/folders/:id', requireAuth, async (req: AuthRequest, res) 
     res.status(403).json({ error: 'Doar administratorul poate șterge definitiv dosare' })
     return
   }
+  await refreshManagedFolderState(req.params.id, true)
   const index = managedFolders.findIndex((item) => item.id === req.params.id && item.deleted)
   if (index < 0) {
     res.status(404).json({ error: 'Dosarul șters nu a fost găsit' })

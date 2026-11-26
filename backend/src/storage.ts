@@ -4,6 +4,7 @@ export interface Repository<T extends { id: string }> {
   create(value: T): Promise<T>
   update(id: string, value: Partial<T>): Promise<T | null>
   delete(id: string): Promise<boolean>
+  invalidateCache?(): void
 }
 
 export class MemoryRepository<T extends { id: string }> implements Repository<T> {

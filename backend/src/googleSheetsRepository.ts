@@ -26,6 +26,10 @@ export class GoogleSheetsRepository<T extends { id: string }> implements Reposit
       Object.entries(filters).every(([key, expected]) => value[key as keyof T] === expected))
   }
 
+  invalidateCache(): void {
+    sheetValueCache.delete(this.initializationKey)
+  }
+
   async getById(id: string): Promise<T | null> {
     const values = await this.readCollection()
     return values.find((value) => value.id === id) || null

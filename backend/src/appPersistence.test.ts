@@ -81,3 +81,28 @@ test('deleting persisted records removes their Drive assets before deleting fold
   assert.equal(await provider.repository('files').getById('file-1'), null)
   assert.equal(await provider.repository('folders').getById('folder-1'), null)
 })
+
+test('refreshing a collection picks up state written by another persistence instance', async () => {
+  const provider = new MemoryStorageProvider()
+  let firstFolders = [{ id: 'folder-1', deleted: false }]
+  const first = new AppPersistence([{
+    name: 'folders',
+    read: () => structuredClone(firstFolders),
+    replace: (values) => { firstFolders = structuredClone(values) as typeof firstFolders },
+  }], (name) => provider.repository(name), provider.files)
+  await first.flush()
+
+  let secondFolders: typeof firstFolders = []
+  const second = new AppPersistence([{
+    name: 'folders',
+    read: () => structuredClone(secondFolders),
+    replace: (values) => { secondFolders = structuredClone(values) as typeof secondFolders },
+  }], (name) => provider.repository(name), provider.files)
+  assert.equal(await second.load(), true)
+
+  firstFolders[0].deleted = true
+  await first.flush()
+  await second.refreshCollection('folders', { id: 'folder-1' })
+
+  assert.equal(secondFolders[0].deleted, true)
+})

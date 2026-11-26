@@ -2328,6 +2328,8 @@ function FileManager({ user }: { user: User }) {
   async function deleteFolder(folder: ManagedFolder) {
     const count = folder.fileCount
     if (!window.confirm(`Mutați dosarul „${folder.name}” și cele ${count} fișiere din el în coșul de gunoi? Le veți putea restaura ulterior.`)) return
+    setError('')
+    setSuccess('')
     const response = await apiFetch(apiUrl(`/api/files/folders/${folder.id}/trash`), {
       method: 'PUT',
       headers: sessionHeaders(user),
@@ -2343,6 +2345,8 @@ function FileManager({ user }: { user: User }) {
   }
 
   async function restoreFolder(folder: ManagedFolder) {
+    setError('')
+    setSuccess('')
     const response = await apiFetch(apiUrl(`/api/files/folders/${folder.id}/restore`), {
       method: 'PUT',
       headers: sessionHeaders(user),
@@ -2356,6 +2360,8 @@ function FileManager({ user }: { user: User }) {
   async function deleteFolderForever(folder: ManagedFolder) {
     const count = folder.fileCount
     if (!window.confirm(`Ștergeți definitiv dosarul „${folder.name}” și toate cele ${count} fișiere din el? Copiile din Google Drive vor fi șterse. Acțiunea nu poate fi anulată.`)) return
+    setError('')
+    setSuccess('')
     const response = await apiFetch(apiUrl(`/api/files/folders/${folder.id}`), {
       method: 'DELETE',
       headers: sessionHeaders(user),
