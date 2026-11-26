@@ -35,13 +35,12 @@ export class AppPersistence {
   }
 
   async load(): Promise<boolean> {
-    const storedCollections = new Map<string, StateRecord[]>()
-    let hasRows = false
-    for (const collection of this.collections) {
-      const rows = await this.repositories.get(collection.name)!.list()
-      hasRows ||= rows.length > 0
-      storedCollections.set(collection.name, rows)
-    }
+    const loaded = await Promise.all(this.collections.map(async (collection) => ({
+      name: collection.name,
+      rows: await this.repositories.get(collection.name)!.list(),
+    })))
+    const storedCollections = new Map(loaded.map(({ name, rows }) => [name, rows]))
+    const hasRows = loaded.some(({ rows }) => rows.length > 0)
     if (!hasRows) return false
 
     for (const collection of this.collections) {

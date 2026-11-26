@@ -52,6 +52,30 @@ test('Google Sheets repository replays create, update, and delete events', async
   assert.equal(await repository.delete('USR-1'), false)
 })
 
+test('parallel collection reads share one Google Sheets API read', async () => {
+  let dataReads = 0
+  const client: GoogleApiClient = {
+    request: async (input) => {
+      const url = String(input)
+      if (url.includes('?fields=sheets.properties')) {
+        return jsonResponse({ sheets: [{ properties: { title: 'AppData' } }] })
+      }
+      if (url.includes('A1%3AE1')) {
+        return jsonResponse({ values: [['collection', 'id', 'operation', 'payload', 'updatedAt']] })
+      }
+      if (url.includes('/values/')) {
+        dataReads += 1
+        return jsonResponse({ values: [['collection', 'id', 'operation', 'payload', 'updatedAt']] })
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    },
+  }
+  const users = new GoogleSheetsRepository<{ id: string }>('shared-read-test', 'users', client)
+  const notes = new GoogleSheetsRepository<{ id: string }>('shared-read-test', 'notes', client)
+  await Promise.all([users.list(), notes.list()])
+  assert.equal(dataReads, 1)
+})
+
 test('Google Drive repository uploads, downloads, and removes file content', async () => {
   let uploadedBytes = new Uint8Array()
   const client: GoogleApiClient = {

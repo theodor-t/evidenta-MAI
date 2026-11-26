@@ -53,15 +53,10 @@ export class GoogleSheetsRepository<T extends { id: string }> implements Reposit
 
   private async readCollection(): Promise<T[]> {
     await this.ensureSheet()
-    const range = encodeURIComponent(`${this.quoteSheetName()}!A:E`)
-    const response = await this.client.request(`${this.baseUrl}/values/${range}`)
-    if (!response.ok) throw await googleApiError(response, 'Google Sheets read')
-
-    const body = await response.json() as { values?: unknown[][] }
-    const rows = body.values?.slice(1) || []
+    const rows = await this.readSheetValues()
     const current = new Map<string, T>()
 
-    for (const row of rows) {
+    for (const row of rows.slice(1)) {
       if (String(row[0] || '') !== this.collection) continue
       const id = String(row[1] || '')
       const operation = String(row[2] || '')
@@ -89,6 +84,33 @@ export class GoogleSheetsRepository<T extends { id: string }> implements Reposit
     return [...current.values()]
   }
 
+  private async readSheetValues(): Promise<unknown[][]> {
+    const cached = sheetValueCache.get(this.initializationKey)
+    if (cached?.values && cached.expiresAt > Date.now()) return cached.values
+    if (cached?.pending) return cached.pending
+
+    const range = encodeURIComponent(`${this.quoteSheetName()}!A:E`)
+    const pending = (async () => {
+      const response = await this.client.request(`${this.baseUrl}/values/${range}`)
+      if (!response.ok) throw await googleApiError(response, 'Google Sheets read')
+      const body = await response.json() as { values?: unknown[][] }
+      const values = body.values || []
+      sheetValueCache.set(this.initializationKey, {
+        values,
+        expiresAt: Date.now() + 1_000,
+      })
+      return values
+    })()
+    sheetValueCache.set(this.initializationKey, { pending, expiresAt: 0 })
+
+    try {
+      return await pending
+    } catch (error) {
+      sheetValueCache.delete(this.initializationKey)
+      throw error
+    }
+  }
+
   private async appendEvent(id: string, operation: 'UPSERT' | 'DELETE', value?: T): Promise<void> {
     await this.ensureSheet()
     const payload = value ? JSON.stringify(value) : ''
@@ -106,6 +128,13 @@ export class GoogleSheetsRepository<T extends { id: string }> implements Reposit
       }),
     })
     if (!response.ok) throw await googleApiError(response, 'Google Sheets write')
+    const cached = sheetValueCache.get(this.initializationKey)
+    if (cached?.values) {
+      sheetValueCache.set(this.initializationKey, {
+        values: [...cached.values, [this.collection, id, operation, payload, new Date().toISOString()]],
+        expiresAt: Date.now() + 1_000,
+      })
+    }
   }
 
   private async ensureSheet(): Promise<void> {
@@ -169,3 +198,8 @@ export class GoogleSheetsRepository<T extends { id: string }> implements Reposit
 }
 
 const initializationPromises = new Map<string, Promise<void>>()
+const sheetValueCache = new Map<string, {
+  values?: unknown[][]
+  pending?: Promise<unknown[][]>
+  expiresAt: number
+}>()
