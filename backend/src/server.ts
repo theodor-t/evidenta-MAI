@@ -53,12 +53,14 @@ app.use((req, res, next) => {
       const current = persistenceQueue.then(() => statePersistence!.flush())
       persistenceQueue = current.catch(() => undefined)
       current.then(() => sendJson(body)).catch((error: unknown) => {
-        console.error('Persistent storage write failed:', error instanceof Error ? error.name : 'unknown error')
+        const detail = error instanceof Error ? error.message : String(error)
+        console.error('Persistent storage write failed:', req.method, req.path, detail.slice(0, 1000))
         statePersistence!.load().then(() => {
           res.status(503)
           sendJson({ error: 'Datele nu au putut fi salvate. Încercați din nou.' })
         }).catch((reloadError: unknown) => {
-          console.error('Persistent storage recovery failed:', reloadError instanceof Error ? reloadError.name : 'unknown error')
+          const recoveryDetail = reloadError instanceof Error ? reloadError.message : String(reloadError)
+          console.error('Persistent storage recovery failed:', recoveryDetail.slice(0, 1000))
           res.status(503)
           sendJson({ error: 'Stocarea nu este disponibilă. Încercați din nou mai târziu.' })
         })
