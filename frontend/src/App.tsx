@@ -229,7 +229,7 @@ function Login({ onLogin, branding, brandingError }: { onLogin: (user: User) => 
         body: JSON.stringify({ login: account, password }),
       })
       if (response.ok) {
-        const managedUser = await response.json() as { id: string; accessToken?: string | null; name: string; login: string; role: Role; sector: string }
+        const managedUser = await response.json() as { id: string; accessToken?: string | null; name: string; login: string; role: Role; sector: string; position?: string; rank?: string; phone?: string }
         onLogin({
           id: managedUser.id,
           accessToken: managedUser.accessToken || undefined,
@@ -237,9 +237,9 @@ function Login({ onLogin, branding, brandingError }: { onLogin: (user: User) => 
           login: managedUser.login,
           role: managedUser.role,
           sector: managedUser.sector,
-          position: managedUser.role === 'SUPER_ADMIN' ? 'Administrator aplicație' : managedUser.role === 'SECTOR_CHIEF' ? 'Șef de sector' : 'Utilizator',
-          rank: '',
-          phone: '',
+          position: managedUser.position || (managedUser.role === 'SUPER_ADMIN' ? 'Administrator aplicație' : managedUser.role === 'SECTOR_CHIEF' ? 'Șef de sector' : 'Utilizator'),
+          rank: managedUser.rank || '',
+          phone: managedUser.phone || '',
         })
         return
       }
@@ -292,7 +292,7 @@ function Login({ onLogin, branding, brandingError }: { onLogin: (user: User) => 
   )
 }
 
-function Shell({ user, onLogout, branding, brandingError, onBrandingChange }: { user: User; onLogout: () => void; branding: Branding; brandingError: string; onBrandingChange: (next: Branding) => void }) {
+function Shell({ user, onLogout, branding, brandingError, onBrandingChange, onUserChange }: { user: User; onLogout: () => void; branding: Branding; brandingError: string; onBrandingChange: (next: Branding) => void; onUserChange: (user: User) => void }) {
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [unreadNotifications, setUnreadNotifications] = useState(0)
   const [notificationError, setNotificationError] = useState('')
@@ -428,7 +428,7 @@ function Shell({ user, onLogout, branding, brandingError, onBrandingChange }: { 
           <Routes>
             <Route path="/" element={<Navigate to="/dashboard" replace />} />
             <Route path="/dashboard" element={<Dashboard user={user} presenceUsers={presenceUsers} presenceError={presenceError} presenceLoading={presenceLoading} />} />
-            <Route path="/profil" element={<Profile user={user} avatarData={avatarData} avatarError={avatarError} onAvatarChange={(next) => { setAvatarData(next); setAvatarError('') }} />} />
+            <Route path="/profil" element={<Profile user={user} avatarData={avatarData} avatarError={avatarError} onAvatarChange={(next) => { setAvatarData(next); setAvatarError('') }} onUserChange={onUserChange} />} />
             <Route path="/aduceri-silite" element={<RecordsModule user={user} type="aduceri" title="Aduceri silite" icon={BriefcaseBusiness} />} />
             <Route path="/procese-verbale" element={<RecordsModule user={user} type="procese" title="Procese verbale" icon={ClipboardList} />} />
             <Route path="/rap" element={<RecordsModule user={user} type="rap" title="RAP" icon={Scale} />} />
@@ -570,12 +570,67 @@ function Dashboard({ user, presenceUsers, presenceError, presenceLoading }: { us
   )
 }
 
-function Profile({ user, avatarData, avatarError, onAvatarChange }: { user: User; avatarData: string | null; avatarError: string; onAvatarChange: (imageData: string | null) => void }) {
+function Profile({ user, avatarData, avatarError, onAvatarChange, onUserChange }: { user: User; avatarData: string | null; avatarError: string; onAvatarChange: (imageData: string | null) => void; onUserChange: (user: User) => void }) {
   const [fileName, setFileName] = useState('')
   const [error, setError] = useState('')
   const [success, setSuccess] = useState('')
   const [reading, setReading] = useState(false)
   const [saving, setSaving] = useState(false)
+  const [editOpen, setEditOpen] = useState(false)
+  const [profileSaving, setProfileSaving] = useState(false)
+  const [profileError, setProfileError] = useState('')
+  const [profileSuccess, setProfileSuccess] = useState('')
+  const [login, setLogin] = useState('')
+  const [firstName, setFirstName] = useState('')
+  const [lastName, setLastName] = useState('')
+  const [phone, setPhone] = useState('')
+  const [position, setPosition] = useState('')
+  const [rank, setRank] = useState('')
+
+  function openProfileEditor() {
+    const [currentFirstName, ...remainingName] = user.name.split(' ')
+    setLogin(user.login)
+    setFirstName(currentFirstName || '')
+    setLastName(remainingName.join(' '))
+    setPhone(user.phone)
+    setPosition(user.position)
+    setRank(user.rank)
+    setProfileError('')
+    setProfileSuccess('')
+    setEditOpen(true)
+  }
+
+  async function saveProfile(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const payload = {
+      login: login.trim(),
+      name: `${firstName.trim()} ${lastName.trim()}`.trim(),
+      phone: phone.trim(),
+      position: position.trim(),
+      rank: rank.trim(),
+    }
+    setProfileSaving(true)
+    setProfileError('')
+    setProfileSuccess('')
+    try {
+      const response = await apiFetch(apiUrl('/api/profile'), {
+        method: 'PUT',
+        headers: sessionHeaders(user, true),
+        body: JSON.stringify(payload),
+      })
+      if (!response.ok) {
+        const body = await response.json() as { error?: string }
+        throw new Error(body.error || 'Profilul nu a putut fi actualizat.')
+      }
+      onUserChange({ ...user, ...payload })
+      setEditOpen(false)
+      setProfileSuccess('Informațiile profilului au fost actualizate.')
+    } catch (saveError) {
+      setProfileError(saveError instanceof Error ? saveError.message : 'Profilul nu a putut fi actualizat.')
+    } finally {
+      setProfileSaving(false)
+    }
+  }
 
   async function uploadAvatar(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.currentTarget.files?.[0]
@@ -637,8 +692,25 @@ function Profile({ user, avatarData, avatarError, onAvatarChange }: { user: User
           {avatarData && <button type="button" className="secondary-button" disabled={saving || reading} onClick={() => void saveAvatar(null)}>Elimină poza</button>}
           {(error || avatarError) && <span className="profile-avatar-error" role="alert">{error || avatarError}</span>}
         </div></article>
-        <article className="panel profile-details"><div className="panel-heading"><div><span>DATE CONT</span><h2>Informații personale</h2></div><button className="secondary-button">Editează</button></div><div className="detail-grid">{[['Utilizator',user.login],['Prenume',user.name.split(' ')[0]],['Nume',user.name.split(' ').slice(1).join(' ')],['Telefon',user.phone],['Funcție',user.position],['Grad',user.rank],['Sector / Sectoare',user.sector],['Rol',user.role],['Creat la','26.11.2026']].map(([label,value]) => <div key={label}><span>{label}</span><strong>{value}</strong></div>)}</div></article>
+        <article className="panel profile-details"><div className="panel-heading"><div><span>DATE CONT</span><h2>Informații personale</h2></div><button type="button" className="secondary-button" onClick={openProfileEditor}>Editează</button></div>{profileSuccess && <div className="form-success" role="status">{profileSuccess}</div>}<div className="detail-grid">{[['Utilizator',user.login],['Prenume',user.name.split(' ')[0]],['Nume',user.name.split(' ').slice(1).join(' ')],['Telefon',user.phone],['Funcție',user.position],['Grad',user.rank],['Sector / Sectoare',user.sector],['Rol',user.role],['Creat la','26.11.2026']].map(([label,value]) => <div key={label}><span>{label}</span><strong>{value || '—'}</strong></div>)}</div></article>
       </section>
+      {editOpen && (
+        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (!profileSaving && event.target === event.currentTarget) setEditOpen(false) }}>
+          <section className="modal-card" role="dialog" aria-modal="true" aria-labelledby="profile-edit-title">
+            <div className="modal-heading"><div><span className="eyebrow">CONT PERSONAL</span><h2 id="profile-edit-title">Editează profilul</h2></div><button type="button" className="icon-button" disabled={profileSaving} aria-label="Închide" onClick={() => setEditOpen(false)}><X size={18}/></button></div>
+            <form className="record-form" onSubmit={(event) => void saveProfile(event)}>
+              <label><span>Utilizator</span><input value={login} maxLength={80} required disabled={profileSaving} onChange={(event) => setLogin(event.target.value)}/></label>
+              <label><span>Prenume</span><input value={firstName} maxLength={59} required disabled={profileSaving} onChange={(event) => setFirstName(event.target.value)}/></label>
+              <label><span>Nume</span><input value={lastName} maxLength={59} required disabled={profileSaving} onChange={(event) => setLastName(event.target.value)}/></label>
+              <label><span>Telefon</span><input value={phone} maxLength={40} disabled={profileSaving} onChange={(event) => setPhone(event.target.value)}/></label>
+              <label><span>Funcție</span><input value={position} maxLength={120} required disabled={profileSaving} onChange={(event) => setPosition(event.target.value)}/></label>
+              <label><span>Grad</span><input value={rank} maxLength={80} disabled={profileSaving} onChange={(event) => setRank(event.target.value)}/></label>
+              {profileError && <div className="form-error" role="alert">{profileError}</div>}
+              <div className="modal-actions"><button type="button" className="secondary-button" disabled={profileSaving} onClick={() => setEditOpen(false)}>Anulează</button><button type="submit" className="primary-button" disabled={profileSaving}>{profileSaving ? <><LoadingSpinner/>Se salvează…</> : 'Salvează'}</button></div>
+            </form>
+          </section>
+        </div>
+      )}
     </>
   )
 }
@@ -2658,6 +2730,10 @@ export default function App() {
     if (nextUser.accessToken) sessionStorage.setItem('authSession', JSON.stringify(nextUser))
     setUser(nextUser)
   }
+  function updateUser(nextUser: User) {
+    if (nextUser.accessToken) sessionStorage.setItem('authSession', JSON.stringify(nextUser))
+    setUser(nextUser)
+  }
   const logout = useCallback(() => {
     sessionStorage.removeItem('authSession')
     setUser(null)
@@ -2680,7 +2756,7 @@ export default function App() {
     <BrowserRouter>
       {apiRequestCount > 0 && <div className="global-loading" role="status" aria-live="polite"><LoadingSpinner/> Se încarcă informațiile…</div>}
       {user
-        ? <Shell user={user} onLogout={logout} branding={branding} brandingError={brandingError} onBrandingChange={updateBranding}/>
+        ? <Shell user={user} onLogout={logout} branding={branding} brandingError={brandingError} onBrandingChange={updateBranding} onUserChange={updateUser}/>
         : <Routes><Route path="*" element={<Login onLogin={login} branding={branding} brandingError={brandingError}/>} /></Routes>}
     </BrowserRouter>
   )

@@ -430,6 +430,9 @@ interface ManagedUser {
   sector: string
   status: 'Activ' | 'Blocat'
   passwordHash: string
+  phone?: string
+  position?: string
+  rank?: string
 }
 
 interface ManagedUserInput extends Partial<ManagedUser> {
@@ -498,6 +501,12 @@ function sessionUserFor(managedUser: ManagedUser): AuthenticatedUser {
   }
 }
 
+function defaultPositionForRole(role: ManagedUser['role']): string {
+  if (role === 'SUPER_ADMIN') return 'Administrator aplicație'
+  if (role === 'SECTOR_CHIEF') return 'Șef de sector'
+  return 'Utilizator'
+}
+
 function currentSessionUser(req: AuthRequest, res: express.Response): AuthenticatedUser | null {
   const managedUser = managedUsers.find((item) => item.id === req.user?.id && item.status === 'Activ')
   if (!managedUser) {
@@ -550,6 +559,9 @@ app.post('/api/users', requireAuth, (req: AuthRequest, res) => {
     sector: body.role === 'SUPER_ADMIN' ? 'Toate sectoarele' : body.sector?.trim() || 'Sector 1',
     status: body.status || 'Activ',
     passwordHash: bcrypt.hashSync(body.password.trim(), 10),
+    phone: '',
+    position: defaultPositionForRole(body.role || 'USER'),
+    rank: '',
   }
   managedUsers.unshift(user)
   addAudit(req, 'Creare', 'Administrare utilizatori', `Utilizatorul ${user.name} a fost creat`)
@@ -614,6 +626,9 @@ app.post('/api/auth/login', (req, res) => {
   addAudit(undefined, 'Autentificare', 'Securitate', 'Autentificare reușită', managedUser.name, managedUser.role)
   res.json({
     ...publicUser(managedUser),
+    position: managedUser.position || defaultPositionForRole(managedUser.role),
+    phone: managedUser.phone || '',
+    rank: managedUser.rank || '',
     accessToken,
   })
 })
@@ -622,6 +637,37 @@ app.get('/api/profile/avatar', requireSessionAuth, (req: AuthRequest, res) => {
   const user = currentSessionUser(req, res)
   if (!user) return
   res.json({ imageData: profileImages.get(user.id) || null })
+})
+
+app.put('/api/profile', requireAuth, (req: AuthRequest, res) => {
+  if (!req.user) {
+    res.status(401).json({ error: 'Sesiunea nu este validă' })
+    return
+  }
+  const user = managedUsers.find((item) => item.id === req.user?.id)
+  if (!user) {
+    res.status(404).json({ error: 'Profilul utilizatorului nu a fost găsit' })
+    return
+  }
+  const profileSchema = z.object({
+    name: z.string().trim().min(1).max(120),
+    login: z.string().trim().min(1).max(80),
+    phone: z.string().trim().max(40),
+    position: z.string().trim().min(1).max(120),
+    rank: z.string().trim().max(80),
+  }).strict()
+  const parsed = profileSchema.safeParse(req.body)
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Completați corect numele, utilizatorul și funcția.' })
+    return
+  }
+  if (managedUsers.some((item) => item.id !== user.id && item.login.toLowerCase() === parsed.data.login.toLowerCase())) {
+    res.status(409).json({ error: 'Există deja un utilizator cu acest login' })
+    return
+  }
+  Object.assign(user, parsed.data)
+  addAudit(req, 'Modificare', 'Profil personal', `Utilizatorul ${user.name} și-a actualizat profilul`)
+  res.json(publicUser(user))
 })
 
 app.put('/api/profile/avatar', requireSessionAuth, (req: AuthRequest, res) => {
